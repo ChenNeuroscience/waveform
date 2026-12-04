@@ -131,6 +131,28 @@ impl Edit<'_> {
         }
         n
     }
+    /// Renumbers cells 1 and up by spike count, most spikes first and packed from 1;
+    /// cell 0 (unclustered) keeps its spikes. Equal counts keep their order.
+    pub(crate) fn sort_by_count(&mut self) -> usize {
+        let counts = counts(&self.labels);
+        let mut order: Vec<u16> = (1..MAX_CELLS as u16)
+            .filter(|&c| counts[c as usize] > 0)
+            .collect();
+        order.sort_by_key(|&c| std::cmp::Reverse(counts[c as usize]));
+        let mut to: Vec<u16> = (0..MAX_CELLS as u16).collect();
+        for (i, &c) in order.iter().enumerate() {
+            to[c as usize] = i as u16 + 1;
+        }
+        let mut n = 0;
+        for c in &mut self.labels {
+            let next = to[*c as usize];
+            if next != *c {
+                *c = next;
+                n += 1;
+            }
+        }
+        n
+    }
     pub(crate) fn polygon(
         &mut self,
         sources: &[u16],
@@ -258,6 +280,14 @@ pub(crate) mod tests {
         e.relabel(1, 2, true);
         assert_eq!(e.labels, vec![3, 2, 3, 1]);
         assert_eq!(counts(&e.labels).iter().sum::<u32>(), 4);
+    }
+    #[test]
+    fn sort_by_count_packs_cells_from_one_and_keeps_zero() {
+        let p = Population::default();
+        let mut e = edit(&p, vec![0, 0, 0, 3, 5, 5, 7, 7, 3, 5]);
+        assert_eq!(e.sort_by_count(), 7);
+        assert_eq!(e.labels, vec![0, 0, 0, 2, 1, 1, 3, 3, 2, 1]);
+        assert_eq!(e.sort_by_count(), 0);
     }
     #[test]
     fn nine_million_spikes_one_hundred_cells() {

@@ -8,7 +8,7 @@ import { StartScreen } from "./shell/StartScreen";
 import { Notice } from "./shell/Notice";
 import { FileInputs } from "./shell/FileInputs";
 import { Divider, usePaneLayout } from "./shell/panes";
-import { SwapPrompt } from "./tiles/SwapPrompt";
+import { pickSwapGroup, SwapPrompt } from "./tiles/SwapPrompt";
 import { TilePrompt } from "./tiles/TilePrompt";
 import type { DragComparison } from "./tiles/tile-gestures";
 import { FloatingWindow } from "./shell/FloatingWindow";
@@ -709,22 +709,19 @@ export default function App() {
       selectDest(group);
     }
   };
-  const swapGroup = async (group: number) => {
-    if (!ready || !swap) {
-      return;
-    }
-    const source = swap.source;
-    if (source === group) {
+  // Swap groups `a` and `b`, carrying the selection along.
+  const swapGroups = async (a: number, b: number) => {
+    if (!ready || a === b) {
       return;
     }
     const result = await operation("edit", {
       action: "swap",
-      source,
-      dest: group,
-      description: `Swap groups ${source} and ${group}`,
+      source: a,
+      dest: b,
+      description: `Swap groups ${a} and ${b}`,
     });
     if (result) {
-      const remap = (n: number) => (n === source ? group : n === group ? source : n);
+      const remap = (n: number) => (n === a ? b : n === b ? a : n);
       setCell(remap);
       setSources((current) => current.map(remap));
       setDest(remap);
@@ -732,7 +729,46 @@ export default function App() {
         id: crypto.randomUUID(),
         session: result.session,
         revision: result.revision,
-        cells: [source, group].filter((n) => result.counts[n] > 0),
+        cells: [a, b].filter((n) => result.counts[n] > 0),
+      });
+    }
+  };
+  // A tile clicked while a swap is pending fills the active box; the second group swaps.
+  const pickSwapTile = (cell: number) => {
+    if (!swap || !data) {
+      return;
+    }
+    const picked = pickSwapGroup(swap, cell, data.counts.length);
+    if (picked.swap) {
+      swapGroups(...picked.swap);
+    } else {
+      setSwap(picked.state);
+    }
+  };
+  // Renumber groups 1 and up by spike count, most first (as the worker does), carrying
+  // the selection along.
+  const sortGroups = async () => {
+    if (!ready || !data) {
+      return;
+    }
+    const counts = data.counts;
+    const order = [...counts.keys()].filter((n) => n > 0 && counts[n] > 0);
+    order.sort((a, b) => counts[b] - counts[a]);
+    const to = new Map(order.map((n, i) => [n, i + 1]));
+    const remap = (n: number) => to.get(n) ?? n;
+    const result = await operation("edit", {
+      action: "sort",
+      description: "Sort groups by spike count",
+    });
+    if (result) {
+      setCell(remap);
+      setSources((current) => current.map(remap));
+      setDest(remap);
+      setTileFeedback({
+        id: crypto.randomUUID(),
+        session: result.session,
+        revision: result.revision,
+        cells: order.flatMap((n) => (remap(n) !== n ? [remap(n)] : [])),
       });
     }
   };
@@ -809,8 +845,10 @@ export default function App() {
     startSwap: (n) => {
       setGrabMode(false);
       setCell(n);
-      setSwap({ source: n });
+      setSwap({ groups: [String(n), ""], active: 1 });
     },
+    switchSwapBox: () => setSwap((s) => s && { ...s, active: s.active === 0 ? 1 : 0 }),
+    sortGroups: () => sortGroups(),
     closePane: () => {
       if (pane) {
         setPanels((ps) => ps.filter((p) => p !== pane));
@@ -987,7 +1025,7 @@ export default function App() {
     onMerge: mergeCells,
     onWaveSplit: previewSplit,
     onPopOut: popOut,
-    onSwapGroup: swapGroup,
+    onSwapGroup: pickSwapTile,
     onCopyToggle: copyMode.toggle,
   };
   return (
@@ -1021,6 +1059,11 @@ export default function App() {
               onOpenFolder={openFolder}
               onResetSettings={resetSettings}
               onOperation={operation}
+              onSort={sortGroups}
+              onSwap={() => {
+                setGrabMode(false);
+                setSwap({ groups: ["", ""], active: 0 });
+              }}
               onPanel={setPane}
               onToggle={showPlot}
             >
@@ -1121,7 +1164,8 @@ export default function App() {
                 <SwapPrompt
                   state={swap}
                   counts={data.counts}
-                  onGroup={swapGroup}
+                  onChange={setSwap}
+                  onSwap={swapGroups}
                   onCancel={() => setSwap(null)}
                 />
               )}

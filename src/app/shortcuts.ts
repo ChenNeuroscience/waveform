@@ -35,6 +35,10 @@ export interface ShortcutContext {
   exportCut: () => void;
   cancelSwap: () => void;
   startSwap: (cell: number) => void;
+  /** Move a pending swap's focus to its other group box. */
+  switchSwapBox: () => void;
+  /** Renumber groups by spike count, most first. */
+  sortGroups: () => void;
   closePane: () => void;
   togglePane: (pane: "help" | "headers" | "history") => void;
   setTool: (tool: string) => void;
@@ -154,7 +158,9 @@ export function useShortcuts(context: ShortcutContext) {
       }
       if (e.code === "Space" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        if (!c.swap) {
+        if (c.swap) {
+          c.switchSwapBox();
+        } else {
           c.setGrabMode(true);
         }
         return;
@@ -204,6 +210,9 @@ export function useShortcuts(context: ShortcutContext) {
         e.preventDefault();
         if (e.key === "Escape" || (e.key.toLowerCase() === "s" && !e.repeat)) {
           c.cancelSwap();
+        }
+        if (e.key === "Tab") {
+          c.switchSwapBox();
         }
         return;
       }
@@ -259,6 +268,10 @@ export function useShortcuts(context: ShortcutContext) {
         e.preventDefault();
         const tools = c.defaultTool === "orbit" ? ["orbit", "brush", "lasso"] : ["brush", "lasso"];
         c.setTool(tools[(tools.indexOf(c.tool) + 1) % tools.length]);
+      }
+      if (e.key.toLowerCase() === "n" && c.ready && !e.repeat) {
+        e.preventDefault();
+        c.sortGroups();
       }
       if (e.key === "Enter" && c.ready) {
         e.preventDefault();

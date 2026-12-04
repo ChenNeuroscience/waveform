@@ -1,4 +1,12 @@
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import {
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Ref,
+} from "react";
 import { createPortal } from "react-dom";
 import { WaveGPU } from "./wave-gpu";
 import { LabelMark } from "../shell/TimelineIcon";
@@ -9,6 +17,7 @@ import { request } from "../worker/client";
 import { Superseded } from "../worker/protocol";
 import { waveX, waveY, type WaveLayout } from "../plots/plot-geometry";
 import { useTileGestures, type DragComparison } from "./tile-gestures";
+import { swapGroups } from "./SwapPrompt";
 import {
   badgeStyle,
   egfSource,
@@ -201,6 +210,9 @@ export function TileWall({
   const [wavesDone, setWavesDone] = useState("");
 
   const all = tileCells(data.counts, splitPoint);
+  // The groups picked for a pending swap, marked until it is done.
+  const groupCount = data.counts.length;
+  const swapping = useMemo(() => (swap ? swapGroups(swap, groupCount) : []), [swap, groupCount]);
   const {
     tuningWidth,
     numericWidth,
@@ -325,7 +337,7 @@ export function TileWall({
   // above the toolbar, while leaving the shared waveform canvas unobstructed.
   useLayoutEffect(() => {
     const highlighted = new Set([
-      swap?.source,
+      ...swapping,
       gestures.target ?? (gestures.dragging === null ? hovered : null),
     ]);
     setGlows(
@@ -346,7 +358,7 @@ export function TileWall({
     height,
     signature,
     tileStride,
-    swap?.source,
+    swapping,
   ]);
   useEffect(() => {
     const ro = new ResizeObserver(() => {
@@ -563,7 +575,7 @@ export function TileWall({
       className="tile-wall"
       data-splitting={splitPoint ? splitPoint.source : undefined}
       data-dragging={gestures.dragging ?? undefined}
-      data-swapping={swap?.source}
+      data-swapping={swap ? swapping.join(" ") : undefined}
       data-copying={copying ? "" : undefined}
       ref={scroller}
       onScroll={(e) => setScroll(e.currentTarget.scrollTop)}
@@ -600,7 +612,7 @@ export function TileWall({
                 key={cell}
                 className={classNames("cell-tile", {
                   selected: selected === cell,
-                  "swap-source": swap?.source === cell,
+                  "swap-source": swapping.includes(cell),
                   "merge-target": gestures.target === cell,
                   "tile-muted": (!!splitPoint || !!copying) && !marked,
                   "tile-marked": marked && !(copying && copyingPath),
