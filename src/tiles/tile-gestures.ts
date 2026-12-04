@@ -59,9 +59,9 @@ export function useTileGestures({
     [scope],
   );
   const begin = (event: ReactPointerEvent<HTMLElement>, cell: number) => {
-    // While splitting, either button on the two split tiles adjusts the gate.
+    // While splitting, only a right-drag on the two split tiles adjusts the gate.
     const splitting = splitSource !== undefined;
-    if (splitting && ![splitSource, splitSource + 1].includes(cell)) {
+    if (splitting && (event.button !== 2 || ![splitSource, splitSource + 1].includes(cell))) {
       return;
     }
     if ((event.target as HTMLElement).closest("button,input,select")) {
@@ -79,7 +79,7 @@ export function useTileGestures({
     const rect = row.getBoundingClientRect();
     const wave = row.querySelector<HTMLElement>(".tile-waves")!;
     const wr = wave.getBoundingClientRect();
-    const gating = splitting || event.button === 2;
+    const gating = event.button === 2;
     if (gating && !(event.target as HTMLElement).closest(".tile-waves")) {
       return;
     }
