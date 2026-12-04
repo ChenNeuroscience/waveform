@@ -535,6 +535,7 @@ async function handle(m: WorkerMessage): Promise<WorkerResult<RequestType>> {
         settings = { ...defaultSettings, pcaSamples: pca };
       }
       const offset = m.featureKey ? 5 : 0;
+      const invert = m.invert ? 1 : 0;
       const projected = m.projection;
       if (
         projected &&
@@ -570,12 +571,13 @@ async function handle(m: WorkerMessage): Promise<WorkerResult<RequestType>> {
                       m.action === "paint" ? 9 : 0,
                       projected.width,
                       projected.height,
+                      invert,
                     ),
                   ),
                 )
               : m.action === "paint"
-                ? w.command_brush(p, n, m.dest, m.ax + offset, m.ay + offset, q, count)
-                : w.command_polygon(p, n, m.dest, m.ax + offset, m.ay + offset, q, count),
+                ? w.command_brush(p, n, m.dest, m.ax + offset, m.ay + offset, q, count, invert)
+                : w.command_polygon(p, n, m.dest, m.ax + offset, m.ay + offset, q, count, invert),
           ),
         );
     } else if (m.action === "sort") {

@@ -91,7 +91,8 @@ pub extern "C" fn command_sort() -> i32 {
         Ok(())
     })
 }
-/// Moves spikes of `sources` inside a polygon of two feature axes into `dest`.
+/// Moves spikes of `sources` inside a polygon of two feature axes (outside, if `invert` is
+/// nonzero) into `dest`.
 #[no_mangle]
 pub unsafe extern "C" fn command_polygon(
     sources: *const u16,
@@ -101,17 +102,19 @@ pub unsafe extern "C" fn command_polygon(
     ay: usize,
     polygon: *const f32,
     n: usize,
+    invert: u32,
 ) -> i32 {
     let (sources, polygon) = (
         slice::from_raw_parts(sources, ns),
         slice::from_raw_parts(polygon, n),
     );
     command(needs(ax.max(ay)), |e| {
-        e.polygon(sources, dest, ax, ay, polygon);
+        e.polygon(sources, dest, ax, ay, polygon, invert != 0);
         Ok(())
     })
 }
-/// Moves spikes of `sources` under a brush stroke of two feature axes into `dest`.
+/// Moves spikes of `sources` under a brush stroke of two feature axes (off it, if `invert`
+/// is nonzero) into `dest`.
 #[no_mangle]
 pub unsafe extern "C" fn command_brush(
     sources: *const u16,
@@ -121,6 +124,7 @@ pub unsafe extern "C" fn command_brush(
     ay: usize,
     points: *const f32,
     n: usize,
+    invert: u32,
 ) -> i32 {
     let (sources, points) = (
         slice::from_raw_parts(sources, ns),
@@ -142,11 +146,12 @@ pub unsafe extern "C" fn command_brush(
         }
     }
     command(needs(ax.max(ay)), |e| {
-        e.mask(sources, dest, ax, ay, &mask);
+        e.mask(sources, dest, ax, ay, &mask, invert != 0);
         Ok(())
     })
 }
-/// Moves spikes of `sources` inside a lasso or brush region of the 3D view into `dest`.
+/// Moves spikes of `sources` inside a lasso or brush region of the 3D view (outside it, if
+/// `invert` is nonzero) into `dest`.
 #[no_mangle]
 pub unsafe extern "C" fn command_region(
     sources: *const u16,
@@ -160,6 +165,7 @@ pub unsafe extern "C" fn command_region(
     radius: f32,
     width: usize,
     height: usize,
+    invert: u32,
 ) -> i32 {
     let region = Region {
         sources: slice::from_raw_parts(sources, ns),
@@ -171,6 +177,7 @@ pub unsafe extern "C" fn command_region(
         radius,
         width,
         height,
+        invert: invert != 0,
     };
     command(needs(offset), |e| {
         e.projected_region(region);

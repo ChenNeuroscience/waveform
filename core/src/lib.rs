@@ -153,6 +153,8 @@ impl Edit<'_> {
         }
         n
     }
+    /// Moves spikes of `sources` inside a polygon of two feature axes (or, with
+    /// `invert`, outside it) into `dest`.
     pub(crate) fn polygon(
         &mut self,
         sources: &[u16],
@@ -160,6 +162,7 @@ impl Edit<'_> {
         ax: usize,
         ay: usize,
         poly: &[f32],
+        invert: bool,
     ) -> usize {
         if poly.len() < 6 || poly.len() % 2 != 0 {
             return 0;
@@ -168,7 +171,7 @@ impl Edit<'_> {
         for i in 0..self.labels.len() {
             if self.labels[i] != dest
                 && sources.contains(&self.labels[i])
-                && inside(self.axis(i, ax), self.axis(i, ay), poly)
+                && inside(self.axis(i, ax), self.axis(i, ay), poly) != invert
             {
                 self.labels[i] = dest;
                 n += 1;
@@ -176,6 +179,8 @@ impl Edit<'_> {
         }
         n
     }
+    /// Moves spikes of `sources` on a 256×256 mask of two feature axes (or, with
+    /// `invert`, off it) into `dest`.
     pub(crate) fn mask(
         &mut self,
         sources: &[u16],
@@ -183,6 +188,7 @@ impl Edit<'_> {
         ax: usize,
         ay: usize,
         mask: &[u8],
+        invert: bool,
     ) -> usize {
         let mut n = 0;
         for i in 0..self.labels.len() {
@@ -190,7 +196,7 @@ impl Edit<'_> {
             let y = (self.axis(i, ay) * 255.).round() as usize;
             if self.labels[i] != dest
                 && sources.contains(&self.labels[i])
-                && mask[y.min(255) * 256 + x.min(255)] != 0
+                && (mask[y.min(255) * 256 + x.min(255)] != 0) != invert
             {
                 self.labels[i] = dest;
                 n += 1;
@@ -273,12 +279,32 @@ pub(crate) mod tests {
         );
         let mut e = edit(&p, vec![1, 1, 2, 2]);
         assert_eq!(
-            e.polygon(&[1, 2], 3, 0, 1, &[0., 0., 0.5, 0., 0.5, 0.5, 0., 0.5]),
+            e.polygon(
+                &[1, 2],
+                3,
+                0,
+                1,
+                &[0., 0., 0.5, 0., 0.5, 0.5, 0., 0.5],
+                false
+            ),
             2
         );
         assert_eq!(e.labels, vec![3, 1, 3, 2]);
         e.relabel(1, 2, true);
         assert_eq!(e.labels, vec![3, 2, 3, 1]);
+        let mut e = edit(&p, vec![1, 1, 2, 2]);
+        assert_eq!(
+            e.polygon(
+                &[1, 2],
+                3,
+                0,
+                1,
+                &[0., 0., 0.5, 0., 0.5, 0.5, 0., 0.5],
+                true
+            ),
+            2
+        );
+        assert_eq!(e.labels, vec![1, 3, 2, 3]);
         assert_eq!(counts(&e.labels).iter().sum::<u32>(), 4);
     }
     #[test]
@@ -306,7 +332,7 @@ pub(crate) mod tests {
         let p = population(vec![1, 2, 3, 4], vec![0; 16]);
         let mut e = edit(&p, vec![0, 7, 7, 5]);
         let mask = vec![1u8; 65536];
-        assert_eq!(e.mask(&[7], 3, 0, 1, &mask), 2);
+        assert_eq!(e.mask(&[7], 3, 0, 1, &mask, false), 2);
         assert_eq!(e.labels, vec![0, 3, 3, 5]);
         let c = counts(&e.labels);
         assert_eq!((c[3], c[0]), (2, 1));

@@ -10,6 +10,7 @@ import {
   featurePlotOrigin,
 } from "./plot-geometry";
 import { ClusterGPU, projections } from "./cluster-gpu";
+import { StrokeOverlay } from "./StrokeOverlay";
 import { type ViewData, type Settings, type FeatureCoordinates } from "../types";
 
 /** Columns and plot size (CSS px) of the 2D grid, as laid out by style.css. */
@@ -92,7 +93,7 @@ export function Clusters({
   selected: number;
   range: number[];
   tool: string;
-  onPolygon: (p: number[], ax: number, ay: number) => void;
+  onPolygon: (p: number[], ax: number, ay: number, invert: boolean) => void;
   onPick: (group: number, source: boolean, toggle: boolean) => void;
 }) {
   const wrapper = useRef<HTMLDivElement>(null);
@@ -110,8 +111,9 @@ export function Clusters({
 
   // The brush/lasso stroke being drawn (state for the overlay, ref for events),
   // and the last pointer position for E/F picking.
-  const [stroke, setStroke] = useState<number[][]>([]);
-  const drawing = useRef<{ plot: number; points: number[][] } | null>(null);
+  const [stroke, setStroke] = useState<{ plot: number; points: number[][]; invert: boolean }>();
+  // A right-button stroke (`invert`) cuts the spikes outside it.
+  const drawing = useRef<{ plot: number; points: number[][]; invert: boolean } | null>(null);
   const pointer = useRef<number[] | null>(null);
 
   useEffect(() => {
@@ -203,7 +205,7 @@ export function Clusters({
     return [e.clientX - b.left, e.clientY - b.top];
   };
   const startStroke = (e: React.PointerEvent) => {
-    if (e.button !== 0 || (tool !== "lasso" && tool !== "brush")) {
+    if ((e.button !== 0 && e.button !== 2) || (tool !== "lasso" && tool !== "brush")) {
       return;
     }
     const p = point(e);
@@ -211,26 +213,26 @@ export function Clusters({
     if (plot === null || p[0] >= grid.width || p[1] >= grid.height) {
       return;
     }
-    drawing.current = { plot, points: [p] };
-    setStroke([p]);
+    drawing.current = { plot, points: [p], invert: e.button === 2 };
+    setStroke({ ...drawing.current, points: [p] });
     e.currentTarget.setPointerCapture(e.pointerId);
   };
   const extendStroke = (e: React.PointerEvent) => {
     pointer.current = point(e);
     if (drawing.current) {
       drawing.current.points.push(pointer.current);
-      setStroke([...drawing.current.points]);
+      setStroke({ ...drawing.current, points: [...drawing.current.points] });
     }
   };
   // A lasso needs at least a triangle; a brush can be a single dab.
   const finishStroke = () => {
     const d = drawing.current;
     drawing.current = null;
-    setStroke([]);
+    setStroke(undefined);
     if (!d || (tool !== "brush" && d.points.length < 3)) {
       return;
     }
-    onPolygon(toFeatureSpace(d.points, d.plot, layout), axes[d.plot][0], axes[d.plot][1]);
+    onPolygon(toFeatureSpace(d.points, d.plot, layout), axes[d.plot][0], axes[d.plot][1], d.invert);
   };
   return (
     <div
@@ -248,6 +250,8 @@ export function Clusters({
         pointer.current = null;
       }}
       onPointerUp={finishStroke}
+      // Right-button strokes cut the inverse, so no context menu.
+      onContextMenu={(e) => e.preventDefault()}
     >
       <canvas ref={canvas} aria-label="Six WebGL2 spike feature projections" />
       <div className="projection-labels" ref={labels}>
@@ -268,16 +272,17 @@ export function Clusters({
           </div>
         ))}
       </div>
-      {stroke.length > 0 && (
-        <svg className="lasso-overlay">
-          <polyline
-            points={stroke.map((p) => p.join(",")).join(" ")}
-            fill={tool === "brush" ? "none" : "rgba(103,217,188,.12)"}
-            stroke="#8ce6cc"
-            strokeWidth={tool === "brush" ? 18 : 1.5}
-            strokeOpacity={tool === "brush" ? 0.3 : 1}
-          />
-        </svg>
+      {stroke && (
+        <StrokeOverlay
+          points={stroke.points}
+          tool={tool}
+          invert={stroke.invert}
+          bounds={{
+            ...featurePlotOrigin(stroke.plot, columns, layout.plot),
+            width: layout.plot,
+            height: layout.plot,
+          }}
+        />
       )}
       {error && <div className="plot-error">{error}</div>}
     </div>

@@ -11,6 +11,7 @@ import {
 import type { FeatureCoordinates, FeatureProjection, Settings, ViewData } from "../types";
 import { ActionMenu } from "../shell/ActionMenu";
 import { ClusterGPU } from "./cluster-gpu";
+import { StrokeOverlay } from "./StrokeOverlay";
 import {
   clusterProjection,
   encodeClusterProjection,
@@ -39,6 +40,8 @@ type Gesture =
       session: string;
       revision: number;
       tool: string;
+      /** A right-button stroke, which cuts the spikes outside it. */
+      invert: boolean;
     };
 
 const EMPTY_AXES: number[][] = [];
@@ -116,7 +119,13 @@ export function Cluster3D({
   selected: number;
   range: number[];
   tool: string;
-  onPolygon: (polygon: number[], ax: number, ay: number, projection?: FeatureProjection) => void;
+  onPolygon: (
+    polygon: number[],
+    ax: number,
+    ay: number,
+    invert: boolean,
+    projection?: FeatureProjection,
+  ) => void;
   onPick: (group: number, source: boolean, toggle: boolean) => void;
   camera: ClusterCamera;
   onCamera: Dispatch<SetStateAction<ClusterCamera>>;
@@ -130,7 +139,7 @@ export function Cluster3D({
   const gpu = useRef<ClusterGPU | null>(null);
   const pointer = useRef<number[] | null>(null);
   const gesture = useRef<Gesture | null>(null);
-  const [stroke, setStroke] = useState<number[][]>([]);
+  const [stroke, setStroke] = useState<{ points: number[][]; invert: boolean }>();
   const [size, setSize] = useState({ width: 260, height: 240 });
   const [version, setVersion] = useState(0);
   const [error, setError] = useState("");
@@ -142,7 +151,7 @@ export function Cluster3D({
   const renderMode = settings.renderMode;
   const cycleFeatures = useCallback(() => {
     gesture.current = null;
-    setStroke([]);
+    setStroke(undefined);
     onOmitted((omitted + 3) % 4);
   }, [omitted, onOmitted]);
 
@@ -230,7 +239,7 @@ export function Cluster3D({
         event.preventDefault();
         event.stopImmediatePropagation();
         gesture.current = null;
-        setStroke([]);
+        setStroke(undefined);
         return;
       }
       const key = event.key.toLowerCase();
@@ -277,15 +286,20 @@ export function Cluster3D({
     }
     const p = point(event);
     pointer.current = p;
+    // With brush or lasso, a right-button stroke cuts the inverse and Alt-drag rotates.
+    const cutting = ["brush", "lasso"].includes(tool);
     const pan = event.button === 1 || (event.button === 0 && event.shiftKey);
-    if (pan || event.button === 2 || (event.button === 0 && tool === "orbit")) {
+    const rotate =
+      (event.button === 0 && (tool === "orbit" || event.altKey)) ||
+      (event.button === 2 && !cutting);
+    if (pan || rotate) {
       gesture.current = {
         kind: pan ? "pan" : "rotate",
         start: p,
         camera,
         pointer: event.pointerId,
       };
-    } else if (event.button === 0 && ["brush", "lasso"].includes(tool)) {
+    } else if ((event.button === 0 || event.button === 2) && cutting) {
       gesture.current = {
         kind: "cut",
         points: [p],
@@ -295,8 +309,9 @@ export function Cluster3D({
         revision: data.revision,
         tool,
         pointer: event.pointerId,
+        invert: event.button === 2,
       };
-      setStroke([p]);
+      setStroke({ points: [p], invert: event.button === 2 });
     } else {
       return;
     }
@@ -312,7 +327,7 @@ export function Cluster3D({
     }
     if (g.kind === "cut") {
       g.points.push(p);
-      setStroke([...g.points]);
+      setStroke({ points: [...g.points], invert: g.invert });
     } else {
       const dx = p[0] - g.start[0];
       const dy = p[1] - g.start[1];
@@ -340,7 +355,7 @@ export function Cluster3D({
       return;
     }
     gesture.current = null;
-    setStroke([]);
+    setStroke(undefined);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
@@ -359,12 +374,13 @@ export function Cluster3D({
       g.points.flatMap(([x, y]) => [x / view.width, 1 - y / view.height]),
       0,
       1,
+      g.invert,
       g.view,
     );
   };
   const cancel = () => {
     gesture.current = null;
-    setStroke([]);
+    setStroke(undefined);
   };
   const prefix = coordinates.mode === "pca" ? "PC" : "A";
   const projectionCode = () =>
@@ -497,26 +513,13 @@ export function Cluster3D({
             </svg>
           </button>
         </div>
-        {stroke.length > 0 && (
-          <svg className="lasso-overlay">
-            <polyline
-              points={stroke.map((p) => p.join(",")).join(" ")}
-              fill={tool === "brush" ? "none" : "rgba(103,217,188,.12)"}
-              fillRule="evenodd"
-              stroke="#8ce6cc"
-              strokeWidth={tool === "brush" ? 18 : 1.5}
-              strokeOpacity={tool === "brush" ? 0.3 : 1}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        )}
+        {stroke && <StrokeOverlay points={stroke.points} tool={tool} invert={stroke.invert} />}
         {error && <div className="plot-error">{error}</div>}
       </div>
       <div className="cluster-3d-hint">
         {tool === "orbit"
           ? "Drag to rotate · Shift-drag to pan · Scroll to zoom"
-          : "Shift-drag to pan · Right-drag to rotate · L cycles tools"}
+          : "Right-drag inverts · Alt-drag rotates · Shift-drag pans"}
         <span>
           {tool === "brush" || tool === "lasso"
             ? "Cuts include all depths."

@@ -38,6 +38,8 @@ interface RegionEdit {
   /** Identify the displayed PCA basis so a stale plot cannot cut another basis. */
   featureKey?: string;
   projection?: FeatureProjection;
+  /** Move the sources' spikes outside the region instead (a right-button stroke). */
+  invert?: boolean;
 }
 export type EditRequest = Session & {
   description: string;

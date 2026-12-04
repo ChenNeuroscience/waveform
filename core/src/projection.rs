@@ -11,6 +11,8 @@ pub(crate) struct Region<'a> {
     pub(crate) radius: f32,
     pub(crate) width: usize,
     pub(crate) height: usize,
+    /// Move the sources' spikes outside the region instead, including any out of view.
+    pub(crate) invert: bool,
 }
 
 /** Rasterise connected brush capsules once; the population pass is O(spikes),
@@ -90,17 +92,16 @@ impl Edit<'_> {
                     + r.matrix[row + 3]
             };
             let (x, y) = (project(0), project(4));
-            if !(0. ..=1.).contains(&x) || !(0. ..=1.).contains(&y) {
-                continue;
-            }
-            let hit = if let Some((mask, w, h)) = &mask {
+            let hit = if !(0. ..=1.).contains(&x) || !(0. ..=1.).contains(&y) {
+                false
+            } else if let Some((mask, w, h)) = &mask {
                 let px = ((x * *w as f32) as usize).min(w - 1);
                 let py = ((y * *h as f32) as usize).min(h - 1);
                 mask[py * w + px] != 0
             } else {
                 inside(x, y, r.points)
             };
-            if hit {
+            if hit != r.invert {
                 self.labels[i] = r.dest;
                 changed += 1;
             }
@@ -143,12 +144,37 @@ mod tests {
                 points: &points,
                 radius: 0.,
                 width: 300,
-                height: 200
+                height: 200,
+                invert: false,
             }),
             2
         );
         assert_eq!(e.labels, [3, 3, 1, 7, 1, 3]);
         assert_eq!(crate::counts(&e.labels)[3], 3);
+    }
+
+    #[test]
+    fn inverted_lasso_moves_the_sources_outside_it_including_out_of_view() {
+        let mut e = fixture();
+        let points = [0.1, 0.1, 0.3, 0.1, 0.3, 0.3, 0.1, 0.3];
+        let region = |matrix| Region {
+            sources: &[1],
+            dest: 3,
+            offset: 0,
+            axes: &[0, 1, 2],
+            matrix,
+            points: &points,
+            radius: 0.,
+            width: 300,
+            height: 200,
+            invert: true,
+        };
+        assert_eq!(e.projected_region(region(&XY)), 2);
+        assert_eq!(e.labels, [1, 1, 3, 7, 3, 3]);
+        let mut e = fixture();
+        let offscreen = [1., 0., 0., 2., 0., 1., 0., 0.];
+        assert_eq!(e.projected_region(region(&offscreen)), 4);
+        assert_eq!(e.labels, [3, 3, 3, 7, 3, 3]);
     }
 
     #[test]
@@ -166,7 +192,8 @@ mod tests {
                 points: &points,
                 radius: 0.,
                 width: 300,
-                height: 200
+                height: 200,
+                invert: false,
             }),
             1
         );
@@ -182,7 +209,8 @@ mod tests {
                 points: &points,
                 radius: 0.,
                 width: 300,
-                height: 200
+                height: 200,
+                invert: false,
             }),
             0
         );
@@ -203,7 +231,8 @@ mod tests {
                 points: &points,
                 radius: 0.,
                 width: 300,
-                height: 200
+                height: 200,
+                invert: false,
             }),
             1
         );
@@ -223,7 +252,8 @@ mod tests {
                 points: &[0.1, 0.2, 0.9, 0.2],
                 radius: 9.,
                 width: 400,
-                height: 200
+                height: 200,
+                invert: false,
             }),
             3
         );

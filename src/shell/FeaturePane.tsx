@@ -107,7 +107,13 @@ export function FeaturePane({
   splitting: boolean;
   grabMode: boolean;
   onHover: (group: number | null) => void;
-  onPolygon: (polygon: number[], ax: number, ay: number, projection?: FeatureProjection) => void;
+  onPolygon: (
+    polygon: number[],
+    ax: number,
+    ay: number,
+    invert: boolean,
+    projection?: FeatureProjection,
+  ) => void;
   onPopPlot: (kind: "features", x: number, y: number) => void;
   mode: FeatureMode;
   onMode: (mode: FeatureMode) => void;

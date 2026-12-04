@@ -363,9 +363,9 @@ mod tests {
             labels: vec![1; n],
         };
         let polygon = [0.75, -0.1, 1.1, -0.1, 1.1, 1.1, 0.75, 1.1];
-        assert_eq!(e.polygon(&[1], 2, 0, 1, &polygon), 0);
+        assert_eq!(e.polygon(&[1], 2, 0, 1, &polygon, false), 0);
         assert_eq!(
-            e.polygon(&[1], 2, 5, 6, &polygon),
+            e.polygon(&[1], 2, 5, 6, &polygon, false),
             n / 2,
             "scores {:?}, bounds {:?}/{:?}",
             &p.values[..16],

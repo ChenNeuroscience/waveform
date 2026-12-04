@@ -112,3 +112,44 @@ test("paint is the default; spaced projections paint/lasso the right axes and ig
     }),
   ).toEqual([187, 187, 187, 255]);
 });
+
+test("right-button brush and lasso strokes cut the source spikes outside them", async ({
+  page,
+}) => {
+  await fixture(page);
+  await destination(page, 3);
+  const second = (await page.locator(".projection-labels > div").nth(1).boundingBox())!;
+  // The first spike (A1=20, A3=30) in the second projection.
+  const x = second.x + 2 + (0.035 + (0.93 * 20) / 255) * (second.width - 4),
+    y = second.y + 2 + (0.965 - (0.93 * 30) / 255) * (second.height - 4);
+  await page.mouse.move(x, y);
+  await page.mouse.down({ button: "right" });
+  await page.mouse.move(x + 30, y - 20, { steps: 5 });
+  await expect(page.locator(".lasso-overlay[data-inverted]")).toHaveCount(1);
+  if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}/brush.png` });
+  await page.mouse.up({ button: "right" });
+  await ready(page);
+  expect(await labels(page)).toEqual([1, 3, 2]);
+  await expect(page.locator(".context-menu")).toHaveCount(0);
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await ready(page);
+  expect(await labels(page)).toEqual([1, 1, 2]);
+  await page.getByRole("button", { name: "Lasso cut", exact: true }).click();
+  await page.mouse.move(x - 8, y - 8);
+  await page.mouse.down({ button: "right" });
+  for (const [dx, dy] of [
+    [8, -8],
+    [8, 8],
+    [-8, 8],
+    [-8, -8],
+  ])
+    await page.mouse.move(x + dx, y + dy, { steps: 3 });
+  // Mid-stroke, the plot is shaded outside the lasso.
+  await expect(page.locator(".lasso-overlay[data-inverted] mask")).toHaveCount(1);
+  if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}/lasso.png` });
+  await page.mouse.up({ button: "right" });
+  await ready(page);
+  expect(await labels(page)).toEqual([1, 3, 2]);
+  await page.getByRole("button", { name: "Edit history", exact: true }).click();
+  await expect(page.getByText("Lasso (inverse) 1 → 3")).toBeVisible();
+});

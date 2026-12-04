@@ -527,6 +527,10 @@ export function HelpPanel() {
       <Shortcut keys="E / F" text="Group under pointer as destination / source" />
       <Shortcut keys="Shift F" text="Toggle the group under the pointer in the source set" />
       <Shortcut keys="Enter / +" text="First unused destination group" />
+      <Shortcut
+        keys="Right-drag"
+        text="Brush / lasso the inverse: cut the spikes outside the stroke"
+      />
       <Shortcut keys="S" text="Swap cell under pointer (Esc cancels)" />
       <Shortcut keys="Space / Tab" text="Switch between the swap's two group boxes" />
       <Shortcut keys="N" text="Sort groups by spike count, most first" />
@@ -543,7 +547,7 @@ export function HelpPanel() {
       <Shortcut keys="G" text="Cycle the three displayed features in 3D" />
       <p className="muted">
         In 3D, drag to rotate, Shift-drag to pan and scroll to zoom. Choose brush or lasso to cut
-        through all depths. L cycles tools; Esc cancels a stroke.
+        through all depths (Alt-drag then rotates). L cycles tools; Esc cancels a stroke.
       </p>
       <Shortcut
         keys="W / R / A / C / V / T / B"
