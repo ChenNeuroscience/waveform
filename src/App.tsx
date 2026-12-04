@@ -772,7 +772,14 @@ export default function App() {
       });
     }
   };
-  const polygon = (points: number[], ax: number, ay: number, projection?: FeatureProjection) => {
+  // A brush or lasso stroke; `invert` (a right-button stroke) moves the spikes outside it.
+  const polygon = (
+    points: number[],
+    ax: number,
+    ay: number,
+    invert: boolean,
+    projection?: FeatureProjection,
+  ) => {
     if (!featureSpace.coordinates) {
       return;
     }
@@ -788,8 +795,9 @@ export default function App() {
       ay,
       polygon: points,
       projection,
+      invert,
       featureKey: featureMode === "pca" ? featureSpace.coordinates.key : undefined,
-      description: `${tool === "brush" ? "Brush" : "Lasso"}${projection ? " 3D" : ""}${featureMode === "pca" ? " (PCs)" : ""} ${sources.join(", ")} → ${dest}`,
+      description: `${tool === "brush" ? "Brush" : "Lasso"}${invert ? " (inverse)" : ""}${projection ? " 3D" : ""}${featureMode === "pca" ? " (PCs)" : ""} ${sources.join(", ")} → ${dest}`,
     });
   };
   const exportCut = async () => {

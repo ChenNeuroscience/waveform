@@ -488,6 +488,24 @@ test("rotated, panned and zoomed amplitude lassos cut the displayed population a
     .toEqual(fixture.labels);
   await page.getByRole("button", { name: "Redo", exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as any).clusterLabels)).toEqual(expected);
+  // The same lasso with the right button cuts the source spikes outside it instead.
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect
+    .poll(() => page.evaluate(() => (window as any).clusterLabels))
+    .toEqual(fixture.labels);
+  await page.mouse.move(box.x + left, box.y + top);
+  await page.mouse.down({ button: "right" });
+  for (const [x, y] of [
+    [right, top],
+    [right, bottom],
+    [left, bottom],
+    [left, top],
+  ])
+    await page.mouse.move(box.x + x, box.y + y, { steps: 4 });
+  await page.mouse.up({ button: "right" });
+  const inverse = fixture.labels.map((label, i) => (label === 1 && expected[i] !== 3 ? 3 : label));
+  await expect.poll(() => page.evaluate(() => (window as any).clusterLabels)).toEqual(inverse);
+  expect(await page.evaluate(() => (window as any).clusterEdits.at(-1).invert)).toBe(true);
   await page.keyboard.press("l");
   await expect(page.getByRole("button", { name: "Rotate 3D view", exact: true })).toHaveAttribute(
     "aria-pressed",

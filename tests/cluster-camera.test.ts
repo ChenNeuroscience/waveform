@@ -70,7 +70,7 @@ it("rotated PCA lasso cuts use the selected PCs including PC4 and support exact 
       withU16(w, [0, 2, 3], (axes) =>
         withF32(w, matrix, (m) =>
           withF32(w, polygon, (p, count) =>
-            w.command_region(sources, n, 3, 5, axes, m, p, count, 0, 300, 200),
+            w.command_region(sources, n, 3, 5, axes, m, p, count, 0, 300, 200, 0),
           ),
         ),
       ),
