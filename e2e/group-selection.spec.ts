@@ -168,9 +168,10 @@ test("S uses the hovered tile, focuses a centred prompt, accepts clicks or numbe
   await expect(swap).toHaveCount(0);
   await tile(page, 4).hover();
   await page.keyboard.press("s");
-  await expect(swap).toContainText("Swap group 4: click or type a group");
-  await expect(swap.getByRole("textbox", { name: "Group to swap with" })).toBeFocused();
-  await swap.getByRole("textbox", { name: "Group to swap with" }).hover();
+  await expect(swap).toContainText("Swap two groups: click or type each");
+  await expect(swap.getByRole("textbox", { name: "First group" })).toHaveValue("4");
+  await expect(swap.getByRole("textbox", { name: "Second group" })).toBeFocused();
+  await swap.getByRole("textbox", { name: "Second group" }).hover();
   await expect(page.locator('.tile-hover-glow[data-cell="4"]')).toBeVisible();
   expect(
     await page
@@ -206,7 +207,7 @@ test("S uses the hovered tile, focuses a centred prompt, accepts clicks or numbe
   await expect(page.locator(".tile-wall")).not.toHaveAttribute("data-dragging");
   await tile(page, 3).hover();
   await page.keyboard.press("s");
-  const input = swap.getByRole("textbox", { name: "Group to swap with" });
+  const input = swap.getByRole("textbox", { name: "Second group" });
   await input.fill("1024");
   await input.press("Enter");
   await expect(swap.getByRole("alert")).toContainText("0 to 1023");
@@ -223,4 +224,59 @@ test("S uses the hovered tile, focuses a centred prompt, accepts clicks or numbe
   await ready(page);
   await expect(swap).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("The toolbar swap takes two groups, typed or clicked, with Space and Tab switching boxes", async ({
+  page,
+}) => {
+  await fixture(page);
+  const swap = page.getByRole("region", { name: "Swap groups", exact: true });
+  const first = swap.getByRole("textbox", { name: "First group" });
+  const second = swap.getByRole("textbox", { name: "Second group" });
+  await page.getByRole("button", { name: "Swap groups", exact: true }).click();
+  await expect(first).toBeFocused();
+  await expect(first).toHaveValue("");
+  await first.fill("1");
+  await first.press("Space");
+  await expect(second).toBeFocused();
+  await second.press("Tab");
+  await expect(first).toBeFocused();
+  await first.press("Tab");
+  await second.fill("2");
+  await second.press("Enter");
+  await ready(page);
+  await expect(swap).toHaveCount(0);
+  expect(await labels(page)).toEqual([0, 2, 1, 4, 4, 6]);
+  // Clicking two tiles fills the boxes in turn and swaps on the second.
+  await page.getByRole("button", { name: "Swap groups", exact: true }).click();
+  await tile(page, 4).click();
+  await expect(first).toHaveValue("4");
+  await expect(second).toBeFocused();
+  await expect(page.locator(".cell-tile.swap-source")).toHaveCount(1);
+  await tile(page, 6).click();
+  await ready(page);
+  await expect(swap).toHaveCount(0);
+  expect(await labels(page)).toEqual([0, 2, 1, 6, 6, 4]);
+  // The toolbar button is not a toggle: pressed again, it starts afresh.
+  await page.getByRole("button", { name: "Swap groups", exact: true }).click();
+  await first.fill("2");
+  await page.getByRole("button", { name: "Swap groups", exact: true }).click();
+  await expect(first).toHaveValue("");
+  await expect(first).toBeFocused();
+});
+
+test("N and the toolbar sort renumber groups by spike count as one undoable edit", async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.locator(".tile-wall").hover();
+  await page.keyboard.press("n");
+  await ready(page);
+  expect(await labels(page)).toEqual([0, 2, 3, 1, 1, 4]);
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await ready(page);
+  expect(await labels(page)).toEqual([0, 1, 2, 4, 4, 6]);
+  await page.getByRole("button", { name: "Sort groups by spike count", exact: true }).click();
+  await ready(page);
+  expect(await labels(page)).toEqual([0, 2, 3, 1, 1, 4]);
 });

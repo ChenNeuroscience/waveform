@@ -20,6 +20,7 @@ export const EXPORTS = {
   command_polygon: 7,
   command_region: 11,
   command_relabel: 3,
+  command_sort: 0,
   command_split: 4,
   compute_bytes: 0,
   compute_handler_count: 0,

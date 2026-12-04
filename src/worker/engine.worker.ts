@@ -511,8 +511,14 @@ async function handle(m: WorkerMessage): Promise<WorkerResult<RequestType>> {
     return view(w, s);
   }
   if (m.type === "edit") {
-    if (!Number.isInteger(m.dest) || m.dest < 0 || m.dest >= 1024) {
-      throw new Error("Destination cell must be 0–1023.");
+    const cells =
+      m.action === "sort"
+        ? []
+        : m.action === "merge" || m.action === "swap"
+          ? [m.source, m.dest]
+          : [m.dest];
+    if (!cells.every((n) => Number.isInteger(n) && n >= 0 && n < 1024)) {
+      throw new Error("Cells must be 0–1023.");
     }
     const id = crypto.randomUUID();
     let settings = defaultSettings;
@@ -572,9 +578,11 @@ async function handle(m: WorkerMessage): Promise<WorkerResult<RequestType>> {
                 : w.command_polygon(p, n, m.dest, m.ax + offset, m.ay + offset, q, count),
           ),
         );
+    } else if (m.action === "sort") {
+      run = () => w.command_sort();
     } else {
-      const { source: from } = m;
-      run = () => w.command_relabel(from, m.dest, m.action === "swap" ? 1 : 0);
+      const { source: from, dest } = m;
+      run = () => w.command_relabel(from, dest, m.action === "swap" ? 1 : 0);
     }
     const { changed, patch } = await command(w, inputs(s, { settings, patch: id }), run);
     if (changed) {

@@ -1,5 +1,12 @@
 import type { ReactNode } from "react";
-import { Undo2, Redo2, Keyboard, Settings as SettingsIcon, History } from "lucide-react";
+import {
+  ArrowLeftRight,
+  Undo2,
+  Redo2,
+  Keyboard,
+  Settings as SettingsIcon,
+  History,
+} from "lucide-react";
 import type { PlotMode, ViewData } from "../types";
 import type { VisiblePlots } from "../tiles/TileWall";
 import type { PanelName } from "./panels";
@@ -28,6 +35,26 @@ function HeadersIcon() {
   );
 }
 
+/** Bars shortening down from a left edge, like the tile wall's rows: groups ordered
+ * by spike count. */
+function SortIcon() {
+  return (
+    <svg
+      width="17"
+      height="17"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3 3v18M7 5h14M7 10h10M7 15h6M7 20h3" />
+    </svg>
+  );
+}
+
 /** File menu, undo/redo, panels, plot toggles and the recording status line. */
 export function Toolbar(p: {
   busy: boolean;
@@ -39,6 +66,10 @@ export function Toolbar(p: {
   onTimeline: () => void;
   message: string;
   onOperation: (type: "undo" | "redo") => void;
+  /** Renumber groups by spike count, most first. */
+  onSort: () => void;
+  /** Start a swap of two groups, both boxes empty. */
+  onSwap: () => void;
   onPanel: (panel: PanelName) => void;
   onToggle: (m: PlotMode, multiple: boolean) => void;
   progress: number;
@@ -87,6 +118,23 @@ export function Toolbar(p: {
       </button>
       <button title="Edit history" aria-label="Edit history" onClick={() => p.onPanel("history")}>
         <History size={17} />
+      </button>
+      <span className="tool-separator" />
+      <button
+        title="Sort groups by spike count, most first [N]"
+        aria-label="Sort groups by spike count"
+        disabled={!p.ready}
+        onClick={p.onSort}
+      >
+        <SortIcon />
+      </button>
+      <button
+        title="Swap two groups [S over a tile]"
+        aria-label="Swap groups"
+        disabled={!p.ready}
+        onClick={p.onSwap}
+      >
+        <ArrowLeftRight size={17} />
       </button>
       <span className="tool-separator" />
       <button

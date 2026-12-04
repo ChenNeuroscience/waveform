@@ -528,12 +528,16 @@ export function HelpPanel() {
       <Shortcut keys="Shift F" text="Toggle the group under the pointer in the source set" />
       <Shortcut keys="Enter / +" text="First unused destination group" />
       <Shortcut keys="S" text="Swap cell under pointer (Esc cancels)" />
+      <Shortcut keys="Space / Tab" text="Switch between the swap's two group boxes" />
+      <Shortcut keys="N" text="Sort groups by spike count, most first" />
       <Shortcut keys="⌘ / Ctrl Z" text="Undo" />
       <Shortcut keys="⌘ / Ctrl ⇧ Z / Ctrl Y" text="Redo" />
       <Shortcut keys="⌘ / Ctrl S" text="Export .cut" />
+      <h3>Clipboard</h3>
       <Shortcut keys="⌘ / Ctrl C" text="Copy plots and statistics (position pane when hovered)" />
       <Shortcut keys="Hold ⌘ / Ctrl C" text="Enter extended copy mode (500 ms)" />
       <Shortcut keys="⌘ / Ctrl A" text="Select all cells in copy mode" />
+      <Shortcut keys="Space + click" text="Copy a plot / close a floating window" />
       <h3>Views</h3>
       <Shortcut keys="Q" text="Switch amplitudes / principal components" />
       <Shortcut keys="G" text="Cycle the three displayed features in 3D" />
@@ -541,7 +545,6 @@ export function HelpPanel() {
         In 3D, drag to rotate, Shift-drag to pan and scroll to zoom. Choose brush or lasso to cut
         through all depths. L cycles tools; Esc cancels a stroke.
       </p>
-      <Shortcut keys="Space + click" text="Copy a plot / close a floating window" />
       <Shortcut
         keys="W / R / A / C / V / T / B"
         text="Show only waves / spatial / spatial autocorrelation / direction / speed / temporal autocorrelation / LFP phase; Shift adds or removes"

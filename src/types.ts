@@ -118,8 +118,10 @@ export interface SplitPoint {
   sample: number;
   threshold: number;
 }
+/** A pending swap: the two group boxes as typed, and the box a clicked tile fills. */
 export interface SwapState {
-  source: number;
+  groups: [string, string];
+  active: 0 | 1;
 }
 export interface TileFeedback {
   id: string;

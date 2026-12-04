@@ -83,6 +83,14 @@ pub extern "C" fn command_relabel(source: u16, dest: u16, swap: u32) -> i32 {
         Ok(())
     })
 }
+/// Renumbers cells 1 and up by spike count, most spikes first (see `Edit::sort_by_count`).
+#[no_mangle]
+pub extern "C" fn command_sort() -> i32 {
+    command(Needs::Labels, |e| {
+        e.sort_by_count();
+        Ok(())
+    })
+}
 /// Moves spikes of `sources` inside a polygon of two feature axes into `dest`.
 #[no_mangle]
 pub unsafe extern "C" fn command_polygon(

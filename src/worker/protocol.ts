@@ -40,14 +40,15 @@ interface RegionEdit {
   projection?: FeatureProjection;
 }
 export type EditRequest = Session & {
-  dest: number;
   description: string;
   newCut?: NewCut;
 } & (
-    | { action: "merge"; source: number }
-    | { action: "swap"; source: number }
-    | ({ action: "paint" } & RegionEdit)
-    | ({ action: "polygon" } & RegionEdit)
+    | { action: "merge"; source: number; dest: number }
+    | { action: "swap"; source: number; dest: number }
+    | ({ action: "paint"; dest: number } & RegionEdit)
+    | ({ action: "polygon"; dest: number } & RegionEdit)
+    /** Renumber cells 1 and up by spike count, most first; cell 0 stays. */
+    | { action: "sort" }
   );
 export type SplitRequest = Session &
   (
