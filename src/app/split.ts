@@ -1,5 +1,5 @@
 /** The waveform split: previews update as the gate is dragged (worker-side, without
- * history); a left click elsewhere finishes it as one undoable edit and Escape
+ * history); a left click anywhere finishes it as one undoable edit and Escape
  * cancels it. Repeated finish/cancel calls share one request. */
 import { useEffect, useRef } from "react";
 import { request } from "../worker/client";
@@ -102,20 +102,14 @@ export function useSplit({
     return completion.current;
   };
 
-  // While a split is open: a left press anywhere except the split tiles'
-  // waveforms finishes it (and that click does nothing else); Escape cancels.
+  // While a split is open: a left press anywhere finishes it (and that click does
+  // nothing else); Escape cancels. Only right-drags adjust the gate.
   useEffect(() => {
     if (!splitPoint) {
       return;
     }
     const complete = (event: PointerEvent) => {
       if (event.button !== 0) {
-        return;
-      }
-      const tile = (event.target as Element | null)
-        ?.closest(".tile-waves")
-        ?.closest<HTMLElement>(".cell-tile");
-      if (tile && [splitPoint.source, splitPoint.source + 1].includes(Number(tile.dataset.cell))) {
         return;
       }
       event.preventDefault();
