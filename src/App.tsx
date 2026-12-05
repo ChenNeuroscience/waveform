@@ -1180,7 +1180,7 @@ export default function App() {
               {splitPoint && (
                 <TilePrompt
                   label="Split cell"
-                  instructions={`Split cell ${splitPoint.source}: right-drag either waveform to move the gate. Click elsewhere to finish, Esc to cancel.`}
+                  instructions={`Split cell ${splitPoint.source}: right-click either waveform to move the gate. Click elsewhere to finish, Esc to cancel.`}
                 />
               )}
               {dragComparison && (
