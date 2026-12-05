@@ -133,7 +133,6 @@ class Demo {
     this.y = VIEW.height / 2;
     this.captions = [];
     this.data = join(WORK, "data");
-    this.thumbnail = THUMB;
   }
   /** A locator for `selector`, or `selector` itself if it is one. */
   at(target) {

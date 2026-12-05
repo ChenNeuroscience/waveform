@@ -8,7 +8,7 @@
 //
 // Scenes start from a fresh browser with nothing saved, so each can be rerecorded on
 // its own (`npm run tutorial -- --only <id>`). See record.mjs for the `d` helpers.
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { amplitudes, blobs, cutLabels, splitGate, toScreen } from "./clusters.mjs";
 
@@ -20,8 +20,8 @@ export const DATA = {
 };
 
 /** The video's thumbnail: a frame `at` this fraction of the way through `scene`. Written
- * beside the video, embedded in it as its cover, and shown on the start screen in the
- * "open" scene, where the app shows its video introduction. */
+ * beside the video and embedded in it as its cover. The start screen's copy, with a play
+ * button, is img/demo_youtube.jpg. */
 export const THUMBNAIL = { scene: "groups", at: 0.5 };
 
 const tile = (d, n) => d.page.locator(`.cell-tile[data-cell="${n}"]`);
@@ -109,14 +109,7 @@ export const scenes = [
     id: "open",
     title: "Opening recordings",
     caption: "Drop a folder of recordings onto the window, or choose files or a folder.",
-    setup: async (d) => {
-      await d.page.goto("http://127.0.0.1:4181/");
-      // Show this video's thumbnail (from the last run), rather than the app's current one.
-      if (existsSync(d.thumbnail)) {
-        const src = `data:image/jpeg;base64,${readFileSync(d.thumbnail).toString("base64")}`;
-        await d.page.locator(".intro-video img").evaluate((img, s) => (img.src = s), src);
-      }
-    },
+    setup: (d) => d.page.goto("http://127.0.0.1:4181/"),
     run: async (d) => {
       await d.move(button(d, "Choose folder"));
       await d.pause(1500);
