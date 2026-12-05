@@ -32,7 +32,8 @@
     "test:rust": "cargo test --manifest-path core/Cargo.toml",
     "bench": "node scripts/benchmark.mjs",
     "test:e2e": "playwright test",
-    "lint": "eslint src --max-warnings 0"
+    "lint": "eslint src --max-warnings 0",
+    "tutorial": "node scripts/tutorial/record.mjs"
   },
   "repository": {
     "type": "git",
