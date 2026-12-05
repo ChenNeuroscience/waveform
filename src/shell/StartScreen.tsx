@@ -1,4 +1,4 @@
-import video from "../../img/demo_youtube.png";
+import video from "../../img/demo_youtube.jpg";
 
 /** Shown before any files are imported. */
 export function StartScreen(p: {
@@ -40,7 +40,7 @@ export function StartScreen(p: {
         </p>
         <a
           className="intro-video"
-          href="https://www.youtube.com/watch?v=36o69CPu-1E"
+          href="https://youtu.be/BWF-gPB1xoo"
           target="_blank"
           rel="noreferrer"
         >

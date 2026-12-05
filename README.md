@@ -6,7 +6,7 @@ Waveform is a browser-based workspace for exploring tetrode recordings and editi
 
 **[Open Waveform](https://chenneuroscience.github.io/waveform/)**, then try the simulated data on the start screen or drop in your own files.
 
-[![Waveform video introduction](img/demo_youtube.png)](https://www.youtube.com/watch?v=36o69CPu-1E)
+[![Waveform video introduction](img/demo_youtube.jpg)](https://youtu.be/BWF-gPB1xoo)
 
 ## Developing
 
@@ -33,6 +33,8 @@ npm run test:e2e     # browser tests (Playwright)
 ```
 
 To write the simulated recordings to disk as real files (`.set`, `.pos`, `.egf`, `.ttl`, tetrode and `.cut`), run `cargo run --release --manifest-path core/Cargo.toml --features cli --bin synthetic -- OUT_DIR`; add `--help` for options such as `--seed`, `--trials`, `--duration`, `--cells` and `--spikes`.
+
+The video tutorial (`docs/tutorial/waveform-tutorial.mp4`, with `chapters.txt`) is recorded from the built app by `npm run tutorial`, which needs ffmpeg. Its scenes are in `scripts/tutorial/scenes.mjs`; `npm run tutorial -- --only <scene>` rerecords some and reuses the rest, and `--list` names them. Intermediate files go to `artifacts/tutorial/`.
 
 The default browser stress test uses 1M spikes. To opt into the 9M case, run `WAVEFORM_STRESS_9M=1 npm run test:e2e -- e2e/synthetic.spec.ts`; it is skipped in ordinary runs and CI.
 

@@ -229,4 +229,6 @@ src/generated/*.wasm
 playwright-report/
 test-results/
 artifacts/
+# The recorded video tutorial (npm run tutorial), published on YouTube instead.
+docs/tutorial/
 sample_data/
