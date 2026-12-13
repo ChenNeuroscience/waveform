@@ -10,6 +10,7 @@ import { FileInputs } from "./shell/FileInputs";
 import { Divider, usePaneLayout } from "./shell/panes";
 import { pickSwapGroup, SwapPrompt } from "./tiles/SwapPrompt";
 import { AutocutPrompt } from "./tiles/AutocutPrompt";
+import { mergeTargetOf, QuickMergePrompt } from "./tiles/QuickMergePrompt";
 import { TilePrompt } from "./tiles/TilePrompt";
 import type { DragComparison } from "./tiles/tile-gestures";
 import { FloatingWindow } from "./shell/FloatingWindow";
@@ -329,6 +330,7 @@ export default function App() {
   };
   const applySelection = (next: RecordingSelection) => {
     setSwap(null);
+    setQuickMerge(null);
     copyMode.end();
     setTileFeedback(null);
     hoveredTile.current = null;
@@ -589,13 +591,19 @@ export default function App() {
   const operation = async (
     type: "edit" | "undo" | "redo" | "autocut",
     payload: Partial<EditRequest> | Partial<AutocutRequest> = {},
+    quickMerging = false,
   ) => {
     // A live auto-cut owns the cut until it is kept or discarded.
     if (!ready || (liveControl.current && type !== "autocut")) {
       return;
     }
+    // Any other edit ends a pending swap, copy mode and quick merge; quick merge's own
+    // merges and undo or redo (of a mis-click, say) keep it going.
     setSwap(null);
     copyMode.end();
+    if (!quickMerging && type !== "undo" && type !== "redo") {
+      setQuickMerge(null);
+    }
     const generation = loadGen.current;
     setHoverCell(null);
     setBusy(true);
@@ -664,6 +672,7 @@ export default function App() {
     setData(null);
     setBusy(false);
     setSwap(null);
+    setQuickMerge(null);
     copyMode.end();
     closeAllCopies();
     setTileFeedback(null);
@@ -829,6 +838,7 @@ export default function App() {
       return;
     }
     setSwap(null);
+    setQuickMerge(null);
     setGrabMode(false);
     const control: AutocutControl = {
       stop: false,
@@ -882,9 +892,13 @@ export default function App() {
       const result = await operation("autocut", { phase: "finish" });
       const made = result?.autocut;
       if (result && made) {
-        // Groups above the cut one moved up to make room; select its largest cluster.
+        // Groups above the cut one moved up to make room. The tile under the pointer
+        // (numbered as the preview was, as recorded) becomes the selection, so it stays
+        // where the person is looking; with no tile there, the selection follows its
+        // cluster. The feature plots paint from the cut's largest cluster.
         const remap = (n: number) => (n > group ? n + made.shift : n);
-        setCell(remap);
+        const under = hoveredTile.current;
+        setCell((n) => under ?? remap(n));
         setDest(remap);
         setSources(made.groups.length ? [made.groups[0]] : [group]);
         setTileFeedback({
@@ -942,6 +956,57 @@ export default function App() {
       autocut(filled[0]);
     } else {
       setAutocutPick("");
+    }
+  };
+  // Quick merge: the box's text while the mode is on, else null, and the group merged
+  // into (by M over a tile, too), 0 unless changed; kept for the session, not saved.
+  const [quickMerge, setQuickMerge] = useState<string | null>(null);
+  const [mergeTarget, setMergeTarget] = useState(0);
+  const startQuickMerge = () => {
+    setGrabMode(false);
+    setSwap(null);
+    setAutocutPick(null);
+    copyMode.end();
+    setQuickMerge(String(mergeTarget));
+  };
+  const changeMergeTarget = (value: string) => {
+    setQuickMerge(value);
+    const n = data && mergeTargetOf(value, data.counts.length);
+    if (n !== undefined && n !== null) {
+      setMergeTarget(n);
+    }
+  };
+  // Merge `group` into the target straight away, as its own edit (moving it there if
+  // the target is empty), carrying the selection along.
+  const quickMergeGroup = async (group: number) => {
+    const target = mergeTarget;
+    if (!ready || !data || group === target || !data.counts[group]) {
+      return;
+    }
+    if (quickMerge !== null && mergeTargetOf(quickMerge, data.counts.length) === undefined) {
+      return;
+    }
+    const result = await operation(
+      "edit",
+      {
+        action: "merge",
+        source: group,
+        dest: target,
+        description: `Quick merge group ${group} into ${target}`,
+      },
+      true,
+    );
+    if (result) {
+      const remap = (n: number) => (n === group ? target : n);
+      setCell(remap);
+      setSources((current) => [...new Set(current.map(remap))]);
+      setDest(remap);
+      setTileFeedback({
+        id: crypto.randomUUID(),
+        session: result.session,
+        revision: result.revision,
+        cells: [target],
+      });
     }
   };
   // A brush or lasso stroke; `invert` (a right-button stroke) moves the spikes outside it.
@@ -1015,6 +1080,7 @@ export default function App() {
     copyPlot: () => copyToClipboard(positionHovered.current ? "path" : "cells"),
     startCopyMode: (hovered) => {
       setGrabMode(false);
+      setQuickMerge(null);
       copyMode.start(hovered, positionHovered.current ? "path" : "cells");
     },
     selectAllCopies: () => copyMode.selectAll(),
@@ -1032,8 +1098,13 @@ export default function App() {
     continueAutocut,
     acceptAutocut,
     discardAutocut,
+    quickMerging: quickMerge !== null,
+    endQuickMerge: () => setQuickMerge(null),
+    startQuickMerge,
+    quickMergeGroup: (n) => void quickMergeGroup(n),
     startSwap: (n) => {
       setGrabMode(false);
+      setQuickMerge(null);
       setCell(n);
       setSwap({ groups: [String(n), ""], active: 1 });
     },
@@ -1215,7 +1286,12 @@ export default function App() {
     onMerge: mergeCells,
     onWaveSplit: previewSplit,
     onPopOut: popOut,
-    onPickGroup: (cell) => (autocutPick !== null ? autocut(cell) : pickSwapTile(cell)),
+    onPickGroup: (cell) =>
+      autocutPick !== null
+        ? autocut(cell)
+        : quickMerge !== null
+          ? quickMergeGroup(cell)
+          : pickSwapTile(cell),
     onCopyToggle: copyMode.toggle,
   };
   return (
@@ -1255,8 +1331,10 @@ export default function App() {
               onSwap={() => {
                 setGrabMode(false);
                 setAutocutPick(null);
+                setQuickMerge(null);
                 setSwap({ groups: ["", ""], active: 0 });
               }}
+              onQuickMerge={startQuickMerge}
               onPanel={setPane}
               onToggle={showPlot}
             >
@@ -1399,6 +1477,14 @@ export default function App() {
                   )}
                 </TilePrompt>
               )}
+              {quickMerge !== null && data && (
+                <QuickMergePrompt
+                  value={quickMerge}
+                  groups={data.counts.length}
+                  onChange={changeMergeTarget}
+                  onEnd={() => setQuickMerge(null)}
+                />
+              )}
               {autocutPick !== null && data && (
                 <AutocutPrompt
                   value={autocutPick}
@@ -1459,7 +1545,8 @@ export default function App() {
                   copying={copyMode.cells}
                   copyingPath={copyMode.kind === "path"}
                   {...{ data, settings, trial, shown, splitPoint, swap, grabMode, headerEdits }}
-                  picking={autocutPick !== null}
+                  picking={autocutPick !== null || quickMerge !== null}
+                  mergeTarget={quickMerge !== null ? mergeTarget : null}
                   cutting={live && [live.group, ...live.groups]}
                   egfNum={egfNum}
                   // While the timeline is on, a rate map for each row ticked in its pane.

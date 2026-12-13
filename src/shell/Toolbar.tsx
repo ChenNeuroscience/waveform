@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import {
   ArrowLeftRight,
+  Merge,
   Undo2,
   Redo2,
   Keyboard,
@@ -75,6 +76,8 @@ export function Toolbar(p: {
   canAutocut: boolean;
   /** Start a swap of two groups, both boxes empty. */
   onSwap: () => void;
+  /** Start quick merge. */
+  onQuickMerge: () => void;
   onPanel: (panel: PanelName) => void;
   onToggle: (m: PlotMode, multiple: boolean) => void;
   progress: number;
@@ -152,6 +155,14 @@ export function Toolbar(p: {
         onClick={p.onSwap}
       >
         <ArrowLeftRight size={17} />
+      </button>
+      <button
+        title="Quick merge: click groups to merge them into group 0 (or another) [M over a tile; hold M]"
+        aria-label="Quick merge"
+        disabled={!p.ready}
+        onClick={p.onQuickMerge}
+      >
+        <Merge size={17} />
       </button>
       <span className="tool-separator" />
       <button

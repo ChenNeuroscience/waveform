@@ -128,6 +128,7 @@ export function TileWall({
   swap,
   picking = false,
   cutting = null,
+  mergeTarget = null,
   headerEdits,
   egfNum,
   timeLabels,
@@ -158,6 +159,8 @@ export function TileWall({
   swap: SwapState | null;
   /** An auto-cut waits on a group: a click picks the tile. */
   picking?: boolean;
+  /** Quick merge's target, marked while it waits for clicks (see `picking`). */
+  mergeTarget?: number | null;
   /** A live auto-cut's groups (the group it cuts and those its clusters take so far),
    * marked while other tiles fade, as for a split. */
   cutting?: number[] | null;
@@ -376,11 +379,21 @@ export function TileWall({
     ro.observe(scroller.current!);
     return () => ro.disconnect();
   }, []);
+  // The selection when the wall last scrolled to it: a renumbering (an auto-cut, sort
+  // or swap) carries the selection to another number with the same spikes, which
+  // isn't a new selection to scroll to.
+  const selectedKey = membershipKey(data, selected);
+  const lastSelected = useRef({ cell: selected, key: selectedKey, session: data.session });
   useEffect(() => {
+    const last = lastSelected.current;
+    lastSelected.current = { cell: selected, key: selectedKey, session: data.session };
+    const renumbered =
+      last.cell !== selected && last.key === selectedKey && last.session === data.session;
     const index = all.indexOf(selected);
     const row = Math.floor(index / columns);
     const el = scroller.current!;
     if (
+      !renumbered &&
       index >= 0 &&
       (row * STRIDE < el.scrollTop || (row + 1) * STRIDE > el.scrollTop + el.clientHeight)
     ) {
@@ -647,7 +660,10 @@ export function TileWall({
             const a = analysisFor(cell);
             // The split pair, auto-cut groups or copy selection is marked; other tiles fade.
             const marked =
-              isSplitTile(cell) || !!cutting?.includes(cell) || !!copying?.includes(cell);
+              isSplitTile(cell) ||
+              !!cutting?.includes(cell) ||
+              cell === mergeTarget ||
+              !!copying?.includes(cell);
             const marker = splitMarker(cell);
             const dragOrigin = gestures.dragging === cell || gestures.settling?.source === cell;
             return (
