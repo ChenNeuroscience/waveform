@@ -379,11 +379,21 @@ export function TileWall({
     ro.observe(scroller.current!);
     return () => ro.disconnect();
   }, []);
+  // The selection when the wall last scrolled to it: a renumbering (an auto-cut, sort
+  // or swap) carries the selection to another number with the same spikes, which
+  // isn't a new selection to scroll to.
+  const selectedKey = membershipKey(data, selected);
+  const lastSelected = useRef({ cell: selected, key: selectedKey, session: data.session });
   useEffect(() => {
+    const last = lastSelected.current;
+    lastSelected.current = { cell: selected, key: selectedKey, session: data.session };
+    const renumbered =
+      last.cell !== selected && last.key === selectedKey && last.session === data.session;
     const index = all.indexOf(selected);
     const row = Math.floor(index / columns);
     const el = scroller.current!;
     if (
+      !renumbered &&
       index >= 0 &&
       (row * STRIDE < el.scrollTop || (row + 1) * STRIDE > el.scrollTop + el.clientHeight)
     ) {

@@ -892,9 +892,13 @@ export default function App() {
       const result = await operation("autocut", { phase: "finish" });
       const made = result?.autocut;
       if (result && made) {
-        // Groups above the cut one moved up to make room; select its largest cluster.
+        // Groups above the cut one moved up to make room. The tile under the pointer
+        // (numbered as the preview was, as recorded) becomes the selection, so it stays
+        // where the person is looking; with no tile there, the selection follows its
+        // cluster. The feature plots paint from the cut's largest cluster.
         const remap = (n: number) => (n > group ? n + made.shift : n);
-        setCell(remap);
+        const under = hoveredTile.current;
+        setCell((n) => under ?? remap(n));
         setDest(remap);
         setSources(made.groups.length ? [made.groups[0]] : [group]);
         setTileFeedback({
