@@ -14,6 +14,23 @@ import { ask, command } from "../src/worker/compute";
 import { withF32, withU16 } from "../src/worker/wasm";
 import { defaultSettings } from "../src/types";
 
+it("gives nearer points the smaller depth, as the depth test expects", () => {
+  // Screen x right and y up make x × y point at the viewer, so depth must run along -(x × y).
+  const m = clusterProjection(
+    { ...DEFAULT_CLUSTER_CAMERA, yaw: 0.9, pitch: -0.3 },
+    500,
+    300,
+  ).matrix;
+  const unit = (v: number[]) => v.map((x) => x / Math.hypot(...v));
+  const [x, y, z] = [0, 4, 8].map((i) => unit(m.slice(i, i + 3)));
+  const toViewer = [
+    x[1] * y[2] - x[2] * y[1],
+    x[2] * y[0] - x[0] * y[2],
+    x[0] * y[1] - x[1] * y[0],
+  ];
+  expect(z.reduce((sum, v, i) => sum + v * toViewer[i], 0)).toBeCloseTo(-1, 5);
+});
+
 it("keeps a rectangular pane isotropic and zooms around the pointer", () => {
   const camera = { ...DEFAULT_CLUSTER_CAMERA, panX: 0.1, panY: -0.05 };
   const view = clusterProjection(camera, 640, 260);
@@ -42,7 +59,7 @@ it("keeps a rectangular pane isotropic and zooms around the pointer", () => {
 it("picks the front spike at an overlap, ignoring the fourth coordinate and clipped points", () => {
   const camera = { ...DEFAULT_CLUSTER_CAMERA, yaw: 0, pitch: 0 };
   const view = clusterProjection(camera, 200, 200);
-  const values = new Float32Array([0.5, 0.5, 0.8, 0, 0.5, 0.5, 0.2, 1, 2, 0.5, 0, 0]);
+  const values = new Float32Array([0.5, 0.5, 0.2, 0, 0.5, 0.5, 0.8, 1, 2, 0.5, 0, 0]);
   const labels = new Uint16Array([1, 2, 3]);
   const times = new Uint32Array([1, 2, 3]);
   expect(nearestCluster3D(values, labels, times, view, 100, 100, 1, [0, 1])).toBe(2);
