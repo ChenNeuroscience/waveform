@@ -39,7 +39,8 @@ export function clusterProjection(
       ...new Float32Array([
         ...row([cy, 0, sy], scale / width, camera.panX),
         ...row([sp * sy, cp, -sp * cy], scale / height, camera.panY),
-        ...row([-cp * sy, sp, cp * cy], 0.5),
+        // Depth runs away from the viewer (-(X × Y)): WebGL keeps the smaller depth.
+        ...row([cp * sy, -sp, -cp * cy], 0.5),
       ]),
     ],
     width,
