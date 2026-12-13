@@ -2,10 +2,6 @@ import { defaultSettings, RENDERING_MODES, type Settings } from "../types";
 
 const limits: Record<Exclude<keyof Settings, "renderMode">, [number, number]> = {
   pcaSamples: [500, 20000],
-  autocutSamples: [2000, 50000],
-  autocutStart: [10, 150],
-  autocutMerge: [0.2, 1.2],
-  autocutSplit: [0.05, 0.8],
   binCm: [0.5, 10],
   smooth: [0, 5],
   maxRate: [0, 50],
@@ -26,18 +22,7 @@ const limits: Record<Exclude<keyof Settings, "renderMode">, [number, number]> = 
   lfpPhaseBin: [5, 90],
 };
 /** Settings added later, so older copies without them are still complete. */
-const OPTIONAL = [
-  "autocutSamples",
-  "autocutStart",
-  "autocutMerge",
-  "autocutSplit",
-  "acBinMs",
-  "dirSmooth",
-  "lfpLow",
-  "lfpHigh",
-  "lfpFreqBin",
-  "lfpPhaseBin",
-];
+const OPTIONAL = ["acBinMs", "dirSmooth", "lfpLow", "lfpHigh", "lfpFreqBin", "lfpPhaseBin"];
 
 /** A flat YAML mapping, deliberately readable in notes and editable by hand. */
 export function encodeSettings(settings: Settings): string {

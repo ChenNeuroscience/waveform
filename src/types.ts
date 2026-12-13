@@ -64,12 +64,6 @@ export interface Settings {
   lfpFreqBin: number;
   /** The spike phase histogram's bin width (degrees). */
   lfpPhaseBin: number;
-  /** Auto-cut: records sampled for fitting, starting pieces, and the valley-to-peak
-   * ratios at or above which pieces merge and below which clusters split. */
-  autocutSamples: number;
-  autocutStart: number;
-  autocutMerge: number;
-  autocutSplit: number;
 }
 export const defaultSettings: Settings = {
   pcaSamples: 5000,
@@ -92,10 +86,6 @@ export const defaultSettings: Settings = {
   lfpHigh: 12,
   lfpFreqBin: 0.25,
   lfpPhaseBin: 15,
-  autocutSamples: 20000,
-  autocutStart: 60,
-  autocutMerge: 0.8,
-  autocutSplit: 0.7,
 };
 export type PlotMode = "waveforms" | "spatial" | "direction" | "speed" | "ac" | "sc" | "phase";
 export type FeatureMode = "amplitudes" | "pca";
@@ -175,9 +165,13 @@ export interface ViewData {
 /** A worker view: features/times are sent only when the recording changes. */
 export type ViewMessage = Omit<ViewData, "features" | "times"> &
   Partial<Pick<ViewData, "features" | "times">> & {
-    /** After an auto-cut of `group`: the groups its clusters went to, largest first, how
-     * far the groups above `group` moved up to make room, and what it did, in words. */
-    autocut?: { group: number; groups: number[]; shift: number; summary: string };
+    /** After an auto-cut of `group` is recorded: the groups its clusters went to,
+     * largest first, how far the groups above `group` moved up to make room, and what
+     * it did, in words. */
+    autocut?: { group: number; groups: number[]; shift: number };
+    /** While an auto-cut of `group` grows: its clusters so far, and whether no further
+     * split pays. */
+    autocutLive?: { group: number; clusters: number; groups: number[]; done: boolean };
   };
 /** The animal's path, shared by every cell; sent once per position settings. */
 export interface Trajectory {

@@ -291,6 +291,23 @@ fn tuning(seed: u32, cell: usize, tetrode: u32) -> Tuning {
     }
 }
 /// Poisson count by inversion; `u` is uniform on [0, 1).
+/// Where a template's variable tail starts, in template samples: two after the dip
+/// that follows the largest peak (on its strongest channel).
+fn template_knee(template: &[f32]) -> f32 {
+    let (mut at, mut top) = (0, 0f32);
+    for (i, &v) in template.iter().enumerate() {
+        if v.abs() > top.abs() {
+            (at, top) = (i, v);
+        }
+    }
+    let (channel, peak) = (at / PADDED, at % PADDED);
+    let wave = &template[channel * PADDED..][..PADDED];
+    let end = (peak + 16).min(PADDED);
+    let dip = (peak + 1..end)
+        .min_by(|&a, &b| (top.signum() * wave[a]).total_cmp(&(top.signum() * wave[b])))
+        .unwrap_or(peak);
+    (dip + 2) as f32
+}
 fn poisson(mean: f64, u: f64) -> u32 {
     let (mut k, mut p) = (0, (-mean).exp());
     let mut cdf = p;
@@ -348,16 +365,16 @@ impl Synthetic {
         });
         let seed = hash(seed ^ tetrode.wrapping_mul(131));
         // Neurons that trigger records sit 20-60 µm from the tetrode; one in five is
-        // fast-spiking. Each is placed again until its typical spike reaches 90% of
-        // threshold, so `cells` counts neurons that give records; fainter ones are the
-        // background population. Index 0 is a placeholder for multi-unit records.
+        // fast-spiking. Each is placed again until its typical spike reaches threshold,
+        // so `cells` counts neurons that give records; fainter ones are the background
+        // population. Index 0 is a placeholder for multi-unit records.
         let neurons: Vec<Neuron> = (0..=cells)
             .map(|cell| {
                 let base = hash(seed ^ (cell as u32).wrapping_mul(701) ^ 0x6e0);
                 let fast = cell > 0 && hash(base ^ 0xfa57) % 5 == 0;
                 let mut neuron = Neuron::new(base, realism::place(base, 20., 60.), fast);
                 for attempt in 1..64u32 {
-                    if cell == 0 || neuron.trigger_peak(realism.falloff) >= 0.9 * THRESHOLD {
+                    if cell == 0 || neuron.trigger_peak(realism.falloff) >= THRESHOLD {
                         break;
                     }
                     let s = hash(base ^ attempt.wrapping_mul(0x632b_e5ab));
@@ -669,13 +686,28 @@ impl Synthetic {
                 * (1. + 0.05 * normal(r(3)));
             // Sub-sample timing jitter (±0.45 samples).
             let jitter = (unit(r(4)) - 0.5) * 0.9;
-            let (start, frac) = ((jitter.floor() + 1.) as usize, jitter - jitter.floor());
+            let start = jitter + 1.;
+            // The sharp spike and the dip just after it repeat closely, but what follows
+            // (repolarisation and after-hyperpolarisation) varies with firing history:
+            // past a knee two samples after the dip, each spike scales and stretches it.
+            let knee = template_knee(template);
+            let tail = (1. + 0.4 * normal(r(14))).max(0.2);
+            let stretch = (1. + 0.15 * normal(r(15))).clamp(0.7, 1.5);
             for (channel, a) in acc.iter_mut().enumerate() {
                 let wave = &template[channel * PADDED..][..PADDED];
                 let gain = gain * (1. + self.trend[label][channel] * (phase - 0.5));
                 for (i, v) in a.iter_mut().enumerate() {
-                    let (l, u) = (wave[start + i], wave[start + i + 1]);
-                    *v += gain * (l + (u - l) * frac);
+                    let mut x = start + i as f32;
+                    let mut scale = gain;
+                    if x > knee {
+                        let past = x - knee;
+                        x = knee + past / stretch;
+                        // Ease in over three samples so the knee leaves no step.
+                        scale *= 1. + (tail - 1.) * (past / 3.).min(1.);
+                    }
+                    let k = (x as usize).min(PADDED - 2);
+                    let f = (x - k as f32).min(1.);
+                    *v += scale * (wave[k] + (wave[k + 1] - wave[k]) * f);
                 }
             }
         }
@@ -688,7 +720,9 @@ impl Synthetic {
         for j in 0..far {
             let k = r(21 + j);
             let w = &self.background.pool[(k as usize % realism::POOL) * 200..][..200];
-            add(acc, w, (hash(k) % 100) as isize - 45, 1.);
+            // Distance and orientation vary each far spike's size (heavy-tailed).
+            let size = 0.7 * (0.5 * normal(hash(k ^ 0x5a))).exp();
+            add(acc, w, (hash(k) % 100) as isize - 45, size);
         }
         for p in 0..realism::PARTNERS {
             if unit(r(40 + p as u32)) < realism::PARTNER_OVERLAP * background {
@@ -712,6 +746,21 @@ impl Synthetic {
         }
         self.episodes
             .contaminate(seconds, artefact, r(30), table, acc);
+        // Slow activity the 300 Hz high-pass lets through (high gamma, ripples): a wander
+        // across the record, mostly shared by the channels, and in about one record in
+        // twenty-five a ripple several times larger.
+        let ripple = if r(50) % 25 == 0 { 3. } else { 1. };
+        let slow = NOISE_RMS * 0.7 * ripple * (-2. * unit(r(51)).max(1e-6).ln()).sqrt();
+        let hz = 150. + 250. * unit(r(52));
+        let at = std::f32::consts::TAU * unit(r(53));
+        for (channel, a) in acc.iter_mut().enumerate() {
+            let own = 0.8 + 0.4 * unit(r(54 + channel as u32));
+            let lag = 0.3 * (unit(r(58 + channel as u32)) - 0.5);
+            for (i, v) in a.iter_mut().enumerate() {
+                let t = i as f32 / 48000.;
+                *v += slow * own * (std::f32::consts::TAU * hz * t + at + lag).sin();
+            }
+        }
         // Log-normal noise level gives heavy tails; multi-unit records are noisier.
         let level = NOISE_RMS * (0.35 * normal(r(5))).exp() * if label == 0 { 1.5 } else { 1. };
         let common = window(r(6));
@@ -1490,7 +1539,7 @@ mod tests {
         // The most theta-modulated cell with enough spikes to measure has more spike
         // pairs one theta cycle apart (~137 ms) than half a cycle apart (~68 ms).
         let cell = (1..=48)
-            .filter(|&c| all.iter().filter(|(l, _)| *l == c).count() >= 400)
+            .filter(|&c| all.iter().filter(|(l, _)| *l == c).count() >= 1500)
             .max_by(|&a, &b| s.modulation[a][0].total_cmp(&s.modulation[b][0]))
             .unwrap();
         let times: Vec<u32> = all
@@ -1566,20 +1615,24 @@ mod tests {
         let mut raw = vec![0u8; s.total * 216];
         s.records(0, &mut raw);
         let cells = spikes(&s);
-        // Mean peak-to-peak amplitude on the strongly drifting channel, first vs last
-        // tenth of the session.
+        // Peak-to-peak amplitude of the mean waveform (which averages the noise away) on
+        // the strongly drifting channel, first vs last tenth of the session.
         let amplitude = |range: std::ops::Range<usize>| {
-            let values: Vec<f32> = range
-                .filter(|&i| cells[i].0 == cell)
-                .map(|i| {
-                    let w = &raw[i * 216 + channel * 54 + 4..][..50];
-                    let (lo, hi) = w.iter().fold((127i8, -128i8), |(lo, hi), &b| {
-                        (lo.min(b as i8), hi.max(b as i8))
-                    });
-                    (hi as f32 - lo as f32).max(0.)
-                })
-                .collect();
-            values.iter().sum::<f32>() / values.len().max(1) as f32
+            let mut mean = [0f32; 50];
+            let mut n = 0;
+            for i in range.filter(|&i| cells[i].0 == cell) {
+                for (m, &b) in mean
+                    .iter_mut()
+                    .zip(&raw[i * 216 + channel * 54 + 4..][..50])
+                {
+                    *m += b as i8 as f32;
+                }
+                n += 1;
+            }
+            let (lo, hi) = mean
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            (hi - lo) / n.max(1) as f32
         };
         let (early, late) = (
             amplitude(0..s.total / 10),

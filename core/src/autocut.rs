@@ -3,13 +3,18 @@
 //! 1. Features: PCA of the 200-sample waveforms on a sample of records, keeping the
 //!    components that stand above the noise floor, scaled so noise has unit variance.
 //! 2. Over-cluster the sample with k-means, so each piece belongs to one source.
-//! 3. Merge neighbouring pieces whose spikes form one hump along the direction that
-//!    best separates them.
+//! 3. Merge pieces, least separated pair first, while one full-covariance Gaussian
+//!    explains a pair better than two by less than a penalty per cluster (BIC times
+//!    `Options::penalty`).
 //! 4. Refine boundaries by hard assignment to Gaussians (PPCA or full covariance)
 //!    plus a uniform noise cluster.
-//! 5. Split any cluster whose spikes form two humps along its main direction.
-//! 6. Label every record with the final models; noise is group 0.
+//! 5. Split clusters in two (2-means) where two Gaussians beat one by the same test.
+//! 6. Look inside each cluster along its own principal directions of the raw
+//!    waveforms for two sources, by the same test.
+//! 7. Label every record with the final models; noise is group 0.
 use nalgebra::{DMatrix, DVector, SymmetricEigen};
+
+pub mod divisive;
 
 const DIM: usize = 200;
 
@@ -21,24 +26,38 @@ pub struct Options {
     pub sample: usize,
     /// Pieces in the initial over-clustering.
     pub start_clusters: usize,
-    /// Merge two pieces when the dip between them is shallower than this: the
-    /// valley's height as a fraction of the lower peak.
-    pub merge_dip: f32,
-    /// Split a cluster when the dip along its main direction is deeper than this.
-    pub split_dip: f32,
     /// Directions of variation per cluster (PPCA); `None` for full covariance.
     pub ppca: Option<usize>,
+    /// How much better two clusters must explain their spikes than one to stay apart,
+    /// as a multiple of the BIC penalty for a cluster; lower splits more.
+    pub penalty: f32,
     pub seed: u64,
 }
+/// The app's options: the live cut (`divisive`) fits its features to a sample of
+/// 10000, and the person cutting decides when it has split enough.
+///
+/// The bottom-up `Fitter` (the CLI's default) trades time for quality through the
+/// sample and its first over-clustering. Benchmark (2026-12-13), native release build
+/// on an Apple M4 MacBook Pro (24 GB), simulated recordings at default realism, seeds 1
+/// and 2, tetrodes 1 (24 neurons) and 3 (48), about 50k spikes each; mean F1 over the
+/// four, and fit-and-label time:
+///
+/// | sample | pieces | mean F1 | time   |
+/// |--------|--------|---------|--------|
+/// | 10000  | 60     | 0.38    | ~1.4 s |
+/// | 10000  | 100    | 0.41    | ~1.7 s |
+/// | 20000  | 150    | 0.43    | ~5 s   |
+/// | 40000  | 200    | 0.44    | ~13 s  |
+///
+/// The supervised ceiling (`oracle`) on the same data averages 0.58.
 impl Default for Options {
     fn default() -> Self {
         Self {
             max_dims: 16,
-            sample: 20000,
-            start_clusters: 60,
-            merge_dip: 0.8,
-            split_dip: 0.7,
-            ppca: Some(2),
+            sample: 10000,
+            start_clusters: 100,
+            ppca: None,
+            penalty: 0.25,
             seed: 1,
         }
     }
@@ -77,8 +96,11 @@ fn waveform(records: &[u8], i: usize, out: &mut [f64; DIM]) {
     }
 }
 
+#[derive(Clone)]
 struct Features {
     mean: [f64; DIM],
+    /// The noise scale: the square root of the noise floor's eigenvalue.
+    noise: f64,
     /// `dims` rows of 200 weights, already divided by the noise scale.
     basis: Vec<[f64; DIM]>,
 }
@@ -132,7 +154,11 @@ impl Features {
                 row
             })
             .collect();
-        Self { mean, basis }
+        Self {
+            mean,
+            noise: scale,
+            basis,
+        }
     }
     fn dims(&self) -> usize {
         self.basis.len()
@@ -257,104 +283,183 @@ fn moments(p: &Points, idx: &[usize]) -> (DVector<f64>, DMatrix<f64>) {
     (mean, cov)
 }
 
-/// How far a 1-D sample is from one hump, between two reference positions `a` and
-/// `b`: the lowest smoothed histogram value between them as a fraction of the lower
-/// of the highest values either side. Near 1 means no dip; near 0 a clear gap.
-/// Also returns the valley's position.
-fn dip(values: &[f64], a: f64, b: f64) -> (f32, f64) {
-    let mut v = values.to_vec();
-    v.sort_by(f64::total_cmp);
-    let n = v.len();
-    let (lo, hi) = (v[n / 200], v[n - 1 - n / 200]);
-    if hi <= lo {
-        return (1., lo);
-    }
-    let bins = ((n as f64).sqrt() * 1.5).clamp(15., 80.) as usize;
-    let width = (hi - lo) / bins as f64;
-    let mut h = vec![0f64; bins];
-    for &x in &v {
-        if (lo..=hi).contains(&x) {
-            h[(((x - lo) / width) as usize).min(bins - 1)] += 1.;
+/// Sufficient statistics of a set of points: count, sum and scatter (sum of outer
+/// products), so sets can be combined without revisiting points.
+#[derive(Clone)]
+struct Stats {
+    n: f64,
+    sum: DVector<f64>,
+    scatter: DMatrix<f64>,
+}
+impl Stats {
+    fn of(p: &Points, idx: &[usize]) -> Self {
+        let d = p.d;
+        let mut sum = DVector::zeros(d);
+        let mut scatter = DMatrix::zeros(d, d);
+        for &i in idx {
+            let x = DVector::from_row_slice(p.row(i));
+            scatter.syger(1., &x, &x, 1.);
+            sum += x;
+        }
+        Self {
+            n: idx.len() as f64,
+            sum,
+            scatter,
         }
     }
-    let kernel = [1., 2., 3., 2., 1.];
-    let smooth: Vec<f64> = (0..bins)
-        .map(|i| {
-            let mut s = 0.;
-            for (j, k) in kernel.iter().enumerate() {
-                let at = i as isize + j as isize - 2;
-                if (0..bins as isize).contains(&at) {
-                    s += k * h[at as usize];
-                }
-            }
-            s
-        })
-        .collect();
-    let bin = |x: f64| (((x - lo) / width).max(0.) as usize).min(bins - 1);
-    let (pa, pb) = {
-        let (x, y) = (bin(a), bin(b));
-        (x.min(y), x.max(y))
-    };
-    if pb <= pa + 1 {
-        return (1., (a + b) / 2.);
+    fn add(&self, o: &Stats) -> Stats {
+        Stats {
+            n: self.n + o.n,
+            sum: &self.sum + &o.sum,
+            scatter: &self.scatter + &o.scatter,
+        }
     }
-    let valley = (pa..=pb)
-        .min_by(|&x, &y| smooth[x].total_cmp(&smooth[y]))
-        .unwrap();
-    let left = smooth[..=valley].iter().cloned().fold(0., f64::max);
-    let right = smooth[valley..].iter().cloned().fold(0., f64::max);
-    let ratio = smooth[valley] / left.min(right).max(1e-9);
-    (ratio as f32, lo + (valley as f64 + 0.5) * width)
+    fn mean(&self) -> DVector<f64> {
+        &self.sum / self.n.max(1.)
+    }
+    /// n times the Gaussian log-likelihood per point, less constants shared by any
+    /// partition of the same points: -n/2 log det(covariance) + n log n (the mixing
+    /// weight).
+    fn log_likelihood(&self) -> f64 {
+        let d = self.sum.len();
+        let m = self.mean();
+        let cov =
+            &self.scatter / self.n.max(1.) - &m * m.transpose() + DMatrix::identity(d, d) * 1e-2;
+        let logdet = match cov.cholesky() {
+            Some(c) => (0..d).map(|i| c.l()[(i, i)].ln()).sum::<f64>() * 2.,
+            None => return f64::NEG_INFINITY,
+        };
+        -0.5 * self.n * logdet + self.n * self.n.max(1.).ln()
+    }
+}
+/// The penalty for one more full-covariance Gaussian among `n` points in `d`
+/// dimensions, times `scale` (1 is BIC).
+fn cluster_penalty(d: usize, n: usize, scale: f32) -> f64 {
+    let params = d + d * (d + 1) / 2 + 1;
+    scale as f64 * 0.5 * params as f64 * (n.max(2) as f64).ln()
+}
+/// How much better two clusters explain their points than one, less the penalty for
+/// the extra cluster: positive keeps them apart.
+fn separation(a: &Stats, b: &Stats, penalty: f64) -> f64 {
+    a.log_likelihood() + b.log_likelihood() - a.add(b).log_likelihood() - penalty
 }
 
-/// Merge the closest pair of neighbouring pieces whose spikes form one hump along
-/// the direction that best separates them (pooled-covariance discriminant). Returns
-/// whether a pair merged.
-fn merge_once(p: &Points, labels: &mut [usize], threshold: f32) -> bool {
-    let d = p.d;
+/// Merge pieces greedily, least separated pair first, while one cluster explains a
+/// pair better than two (see `separation`). Returns the clusters left.
+fn merge_all(p: &Points, labels: &mut [usize], penalty: f64) -> usize {
     let k = renumber(labels);
     let groups = members(labels, k);
-    let stats: Vec<_> = groups.iter().map(|g| moments(p, g)).collect();
-    // Candidate pairs: each piece with its three nearest by mean, closest first.
-    let mut pairs = vec![];
-    for a in 0..k {
-        let mut near: Vec<(f64, usize)> = (0..k)
-            .filter(|&b| b != a)
-            .map(|b| ((&stats[a].0 - &stats[b].0).norm_squared(), b))
-            .collect();
-        near.sort_by(|x, y| x.0.total_cmp(&y.0));
-        for &(dist, b) in near.iter().take(3) {
-            pairs.push((dist, a.min(b), a.max(b)));
-        }
-    }
-    pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
-    pairs.dedup_by(|x, y| x.1 == y.1 && x.2 == y.2);
-    for &(_, a, b) in &pairs {
-        let pooled = &stats[a].1 + &stats[b].1 + DMatrix::identity(d, d) * 1e-3;
-        let Some(chol) = pooled.cholesky() else {
-            continue;
-        };
-        let w = chol.solve(&(&stats[b].0 - &stats[a].0));
-        let project = |i: usize| w.iter().zip(p.row(i)).map(|(w, x)| w * x).sum::<f64>();
-        let values: Vec<f64> = groups[a]
-            .iter()
-            .chain(&groups[b])
-            .map(|&i| project(i))
-            .collect();
-        let (ma, mb) = (w.dot(&stats[a].0), w.dot(&stats[b].0));
-        if dip(&values, ma, mb).0 >= threshold {
-            for l in labels.iter_mut() {
-                if *l == b {
-                    *l = a;
+    let mut stats: Vec<Option<Stats>> = groups.iter().map(|g| Some(Stats::of(p, g))).collect();
+    let mut into: Vec<usize> = (0..k).collect();
+    loop {
+        let live: Vec<usize> = (0..k).filter(|&a| stats[a].is_some()).collect();
+        let mut best: Option<(f64, usize, usize)> = None;
+        for &a in &live {
+            let sa = stats[a].as_ref().unwrap();
+            let ma = sa.mean();
+            let mut near: Vec<(f64, usize)> = live
+                .iter()
+                .filter(|&&b| b != a)
+                .map(|&b| ((&ma - stats[b].as_ref().unwrap().mean()).norm_squared(), b))
+                .collect();
+            near.sort_by(|x, y| x.0.total_cmp(&y.0));
+            for &(_, b) in near.iter().take(5) {
+                let s = separation(sa, stats[b].as_ref().unwrap(), penalty);
+                if s < 0. && best.is_none_or(|(v, _, _)| s < v) {
+                    best = Some((s, a, b));
                 }
             }
-            return true;
+        }
+        let Some((_, a, b)) = best else { break };
+        let merged = stats[a].as_ref().unwrap().add(stats[b].as_ref().unwrap());
+        stats[a] = Some(merged);
+        stats[b] = None;
+        into[b] = a;
+    }
+    let root = |mut x: usize| {
+        while into[x] != x {
+            x = into[x];
+        }
+        x
+    };
+    for l in labels.iter_mut() {
+        *l = root(*l);
+    }
+    renumber(labels)
+}
+
+/// Split each cluster in two (2-means from its two most distant quartile points)
+/// where two Gaussians explain it better than one (see `separation`). Returns how
+/// many were split.
+fn split_all(
+    p: &Points,
+    labels: &mut [usize],
+    penalty: f64,
+    min_size: usize,
+    rng: &mut Rng,
+) -> usize {
+    let k = labels
+        .iter()
+        .filter(|&&l| l != usize::MAX)
+        .max()
+        .map_or(0, |m| m + 1);
+    let groups = members(labels, k);
+    let mut next = k;
+    let mut splits = 0;
+    for g in groups.iter().filter(|g| g.len() >= 2 * min_size) {
+        if let Some((_, part)) = best_split(p, g, penalty, min_size, rng) {
+            for (&i, &side) in g.iter().zip(&part) {
+                if side == 1 {
+                    labels[i] = next;
+                }
+            }
+            next += 1;
+            splits += 1;
         }
     }
-    false
+    splits
+}
+
+/// The best of a few seeded 2-means splits of the points `g`, by `separation`, if
+/// any keeps both sides at least `min_size` and beats one Gaussian: the separation
+/// and each point's side (0 or 1).
+fn best_split(
+    p: &Points,
+    g: &[usize],
+    penalty: f64,
+    min_size: usize,
+    rng: &mut Rng,
+) -> Option<(f64, Vec<usize>)> {
+    if g.len() < 2 * min_size {
+        return None;
+    }
+    let sub = Points {
+        d: p.d,
+        x: g.iter().flat_map(|&i| p.row(i).to_vec()).collect(),
+    };
+    let mut best: Option<(f64, Vec<usize>)> = None;
+    for _ in 0..3 {
+        let mut centres = seed(&sub, 2, rng);
+        let mut part = vec![0; sub.n()];
+        for _ in 0..30 {
+            if lloyd(&sub, &mut centres, &mut part) == 0 {
+                break;
+            }
+        }
+        let (left, right): (Vec<usize>, Vec<usize>) = (0..sub.n()).partition(|&j| part[j] == 0);
+        if left.len() < min_size || right.len() < min_size {
+            continue;
+        }
+        let s = separation(&Stats::of(&sub, &left), &Stats::of(&sub, &right), penalty);
+        if s > 0. && best.as_ref().is_none_or(|(v, _)| s > *v) {
+            best = Some((s, part));
+        }
+    }
+    best
 }
 
 /// A Gaussian cluster: mean and Cholesky factor of its covariance.
+#[derive(Clone)]
 struct Gaussian {
     mean: DVector<f64>,
     chol: DMatrix<f64>,
@@ -362,6 +467,14 @@ struct Gaussian {
     constant: f64,
 }
 impl Gaussian {
+    /// A placeholder unit Gaussian in `d` dimensions.
+    fn empty(d: usize) -> Self {
+        Self {
+            mean: DVector::zeros(d),
+            chol: DMatrix::identity(d, d),
+            constant: 0.,
+        }
+    }
     fn fit(p: &Points, idx: &[usize], weight: f64, ppca: Option<usize>) -> Option<Self> {
         let d = p.d;
         let (mean, mut cov) = moments(p, idx);
@@ -403,6 +516,7 @@ impl Gaussian {
     }
 }
 
+#[derive(Clone)]
 struct Model {
     clusters: Vec<Gaussian>,
     /// Score of the uniform noise cluster.
@@ -457,81 +571,183 @@ fn refine_step(
     moved
 }
 
-/// Split clusters whose spikes form two humps along their main direction. Returns
-/// how many were split.
-fn split(p: &Points, labels: &mut [usize], threshold: f32, min_size: usize) -> usize {
-    let k = labels
-        .iter()
-        .filter(|&&l| l != usize::MAX)
-        .max()
-        .map_or(0, |m| m + 1);
-    let groups = members(labels, k);
-    let mut next = k;
-    let mut splits = 0;
-    for g in groups.iter().filter(|g| g.len() >= 2 * min_size) {
-        let (mean, cov) = moments(p, g);
-        let eig = SymmetricEigen::new(cov);
-        let top = (0..p.d)
-            .max_by(|&a, &b| eig.eigenvalues[a].total_cmp(&eig.eigenvalues[b]))
-            .unwrap();
-        let v = eig.eigenvectors.column(top);
-        let values: Vec<f64> = g
-            .iter()
-            .map(|&i| {
-                p.row(i)
-                    .iter()
-                    .zip(v.iter())
-                    .zip(mean.iter())
-                    .map(|((x, v), m)| v * (x - m))
-                    .sum()
-            })
-            .collect();
-        // Two reference positions from 1-D 2-means.
-        let mut sorted = values.clone();
-        sorted.sort_by(f64::total_cmp);
-        let (mut a, mut b) = (sorted[sorted.len() / 4], sorted[sorted.len() * 3 / 4]);
-        for _ in 0..20 {
-            let cut = (a + b) / 2.;
-            let (left, right): (Vec<f64>, Vec<f64>) = values.iter().partition(|&&x| x < cut);
-            if left.is_empty() || right.is_empty() {
-                break;
-            }
-            a = left.iter().sum::<f64>() / left.len() as f64;
-            b = right.iter().sum::<f64>() / right.len() as f64;
-        }
-        let (ratio, valley) = dip(&values, a, b);
-        let below = values.iter().filter(|&&x| x < valley).count();
-        if ratio < threshold && below >= min_size && g.len() - below >= min_size {
-            for (&i, &x) in g.iter().zip(&values) {
-                if x >= valley {
-                    labels[i] = next;
-                }
-            }
-            next += 1;
-            splits += 1;
+/// A split found inside one cluster: its own principal directions of the raw
+/// waveforms, and two Gaussians there. Spikes of `from` more likely under the second
+/// go to cluster `to`.
+struct LocalSplit {
+    from: usize,
+    to: usize,
+    mean: [f64; DIM],
+    /// Rows of 200 weights, already divided by the noise scale.
+    basis: Vec<[f64; DIM]>,
+    sides: [Gaussian; 2],
+}
+impl LocalSplit {
+    fn project(&self, w: &[f64; DIM], out: &mut [f64]) {
+        for (o, row) in out.iter_mut().zip(&self.basis) {
+            *o = row
+                .iter()
+                .zip(w.iter().zip(&self.mean))
+                .map(|(b, (v, m))| b * (v - m))
+                .sum();
         }
     }
-    splits
+    /// Whether waveform `w` belongs to the second side.
+    fn moves(&self, w: &[f64; DIM], y: &mut [f64], z: &mut [f64]) -> bool {
+        self.project(w, y);
+        self.sides[1].score(y, z) < self.sides[0].score(y, z)
+    }
+}
+
+/// Directions of variation inside each cluster, from its own raw waveforms.
+const LOCAL_DIMS: usize = 4;
+/// Most spikes of a cluster used to find its local directions.
+const LOCAL_SAMPLE: usize = 3000;
+
+/// Look inside one cluster (`g`, sample indices) for two sources: in the cluster's
+/// own top principal directions (noise-scaled by `noise`), the best of a few 2-means
+/// runs, kept if two Gaussians beat one (see `separation`).
+fn local_split(
+    records: &[u8],
+    g: &[usize],
+    noise: f64,
+    scale: f32,
+    min_size: usize,
+    rng: &mut Rng,
+) -> Option<(LocalSplit, Vec<bool>)> {
+    let step = g.len().div_ceil(LOCAL_SAMPLE).max(1);
+    let fit: Vec<usize> = g.iter().step_by(step).copied().collect();
+    let mut mean = [0.; DIM];
+    let mut w = [0.; DIM];
+    for &i in &fit {
+        waveform(records, i, &mut w);
+        mean.iter_mut().zip(&w).for_each(|(m, v)| *m += v);
+    }
+    mean.iter_mut().for_each(|m| *m /= fit.len() as f64);
+    let mut cov = DMatrix::<f64>::zeros(DIM, DIM);
+    for &i in &fit {
+        waveform(records, i, &mut w);
+        let x = DVector::from_iterator(DIM, w.iter().zip(&mean).map(|(v, m)| v - m));
+        cov.syger(1., &x, &x, 1.);
+    }
+    cov /= (fit.len().max(2) - 1) as f64;
+    let eig = SymmetricEigen::new(cov);
+    let mut order: Vec<usize> = (0..DIM).collect();
+    order.sort_by(|&a, &b| eig.eigenvalues[b].total_cmp(&eig.eigenvalues[a]));
+    let basis: Vec<[f64; DIM]> = order[..LOCAL_DIMS]
+        .iter()
+        .map(|&k| std::array::from_fn(|j| eig.eigenvectors[(j, k)] / noise))
+        .collect();
+    let mut split = LocalSplit {
+        from: 0,
+        to: 0,
+        mean,
+        basis,
+        sides: [Gaussian::empty(LOCAL_DIMS), Gaussian::empty(LOCAL_DIMS)],
+    };
+    let mut x = vec![0.; g.len() * LOCAL_DIMS];
+    for (j, &i) in g.iter().enumerate() {
+        waveform(records, i, &mut w);
+        split.project(&w, &mut x[j * LOCAL_DIMS..][..LOCAL_DIMS]);
+    }
+    let sub = Points { d: LOCAL_DIMS, x };
+    let penalty = cluster_penalty(LOCAL_DIMS, sub.n(), scale);
+    let mut best: Option<(f64, Vec<usize>)> = None;
+    for _ in 0..3 {
+        let mut centres = seed(&sub, 2, rng);
+        let mut part = vec![0; sub.n()];
+        for _ in 0..30 {
+            if lloyd(&sub, &mut centres, &mut part) == 0 {
+                break;
+            }
+        }
+        let (a, b): (Vec<usize>, Vec<usize>) = (0..sub.n()).partition(|&j| part[j] == 0);
+        if a.len() < min_size || b.len() < min_size {
+            continue;
+        }
+        let s = separation(&Stats::of(&sub, &a), &Stats::of(&sub, &b), penalty);
+        if s > 0. && best.as_ref().is_none_or(|(v, _)| s > *v) {
+            best = Some((s, part));
+        }
+    }
+    let (_, part) = best?;
+    let (a, b): (Vec<usize>, Vec<usize>) = (0..sub.n()).partition(|&j| part[j] == 0);
+    let n = sub.n() as f64;
+    split.sides = [
+        Gaussian::fit(&sub, &a, a.len() as f64 / n, None)?,
+        Gaussian::fit(&sub, &b, b.len() as f64 / n, None)?,
+    ];
+    let mut z = vec![0.; LOCAL_DIMS];
+    let moved: Vec<bool> = (0..sub.n())
+        .map(|j| {
+            split.sides[1].score(sub.row(j), &mut z) < split.sides[0].score(sub.row(j), &mut z)
+        })
+        .collect();
+    let count = moved.iter().filter(|&&m| m).count();
+    (count >= min_size && sub.n() - count >= min_size).then_some((split, moved))
+}
+
+/// One round of local splits over every cluster. `labels` index clusters,
+/// `usize::MAX` noise; `clusters` is their count. Returns the new splits.
+fn local_splits(
+    records: &[u8],
+    labels: &mut [usize],
+    clusters: usize,
+    noise: f64,
+    scale: f32,
+    min_size: usize,
+    rng: &mut Rng,
+) -> Vec<LocalSplit> {
+    let groups = members(labels, clusters);
+    let mut out = vec![];
+    for (k, g) in groups.iter().enumerate() {
+        if g.len() < 2 * min_size {
+            continue;
+        }
+        if let Some((mut split, moved)) = local_split(records, g, noise, scale, min_size, rng) {
+            split.from = k;
+            split.to = clusters + out.len();
+            for (&i, &m) in g.iter().zip(&moved) {
+                if m {
+                    labels[i] = split.to;
+                }
+            }
+            out.push(split);
+        }
+    }
+    out
 }
 
 /// A fitted cut: features and cluster models, ready to label any record.
 pub struct Fitted {
     features: Features,
     model: Model,
+    /// Splits found inside the model's clusters, in order.
+    rules: Vec<LocalSplit>,
     pub dims: usize,
     pub log: Vec<String>,
 }
 impl Fitted {
     pub fn clusters(&self) -> usize {
-        self.model.clusters.len()
+        self.model.clusters.len() + self.rules.len()
     }
     /// The cluster (0-based) of each 216-byte record, or `None` for noise.
     pub fn assign(&self, records: &[u8], out: &mut Vec<Option<usize>>) {
         let d = self.dims;
         let (mut z, mut f) = (vec![0.; d], vec![0.; d]);
+        let (mut w, mut y, mut zl) = ([0.; DIM], [0.; LOCAL_DIMS], [0.; LOCAL_DIMS]);
         for i in 0..records.len() / 216 {
             self.features.project(records, i, &mut f);
-            out.push(self.model.assign(&f, &mut z));
+            let mut k = self.model.assign(&f, &mut z);
+            if !self.rules.is_empty() {
+                waveform(records, i, &mut w);
+            }
+            for rule in &self.rules {
+                if k == Some(rule.from) && rule.moves(&w, &mut y, &mut zl) {
+                    k = Some(rule.to);
+                }
+            }
+            out.push(k);
         }
     }
 }
@@ -539,6 +755,7 @@ impl Fitted {
 const LLOYD_ITERATIONS: u32 = 50;
 const REFINE_ITERATIONS: u32 = 30;
 const SPLIT_ROUNDS: u32 = 3;
+const WAVE_ROUNDS: u32 = 4;
 
 enum Stage {
     Features,
@@ -547,6 +764,7 @@ enum Stage {
     Merge,
     Refine { iteration: u32, round: u32 },
     Split { round: u32 },
+    Waves { round: u32 },
     Done,
 }
 
@@ -554,7 +772,9 @@ enum Stage {
 /// between steps (see `autocut_step`). `fit` runs every step at once.
 pub struct Fitter {
     o: Options,
+    /// The sampled records, back to back.
     sample: Vec<u8>,
+    rules: Vec<LocalSplit>,
     stage: Stage,
     rng: Rng,
     features: Option<Features>,
@@ -579,6 +799,7 @@ impl Fitter {
             rng: Rng(o.seed),
             o: o.clone(),
             sample,
+            rules: vec![],
             stage: Stage::Features,
             features: None,
             p: Points { d: 1, x: vec![] },
@@ -609,13 +830,16 @@ impl Fitter {
                 let m = self.sample.len() / 216;
                 let all: Vec<usize> = (0..m).collect();
                 let features = Features::fit(&self.sample, &all, o.max_dims, &mut self.log);
-                let d = features.dims();
-                let mut x = vec![0.; m * d];
-                for i in 0..m {
-                    features.project(&self.sample, i, &mut x[i * d..][..d]);
-                }
-                self.p = Points { d, x };
-                self.sample = vec![];
+                let project = |f: &Features| {
+                    let d = f.dims();
+                    let mut x = vec![0.; m * d];
+                    for i in 0..m {
+                        f.project(&self.sample, i, &mut x[i * d..][..d]);
+                    }
+                    Points { d, x }
+                };
+                self.p = project(&features);
+                let d = self.p.d;
                 self.min_size = (2 * d).max(20);
                 // The noise cluster is uniform over the sample's bounding box.
                 let p = &self.p;
@@ -653,20 +877,17 @@ impl Fitter {
                 }
             }
             Stage::Merge => {
-                if merge_once(p, &mut self.labels, o.merge_dip) {
-                    self.merges += 1;
-                    self.message = format!("Merged pieces: {} left", self.pieces - self.merges);
-                    self.progress = 0.4 + 0.2 * self.merges as f32 / self.pieces.max(1) as f32;
-                } else {
-                    let k = renumber(&mut self.labels);
-                    self.log
-                        .push(format!("merge: {} merges leave {k} clusters", self.merges));
-                    self.progress = 0.6;
-                    self.stage = Stage::Refine {
-                        iteration: 0,
-                        round: 0,
-                    };
-                }
+                let penalty = cluster_penalty(p.d, p.n(), o.penalty);
+                let k = merge_all(p, &mut self.labels, penalty);
+                self.merges = self.pieces - k;
+                self.log
+                    .push(format!("merge: {} merges leave {k} clusters", self.merges));
+                self.message = format!("Merged pieces: {k} left");
+                self.progress = 0.6;
+                self.stage = Stage::Refine {
+                    iteration: 0,
+                    round: 0,
+                };
             }
             Stage::Refine { iteration, round } => {
                 let moved = refine_step(
@@ -688,7 +909,7 @@ impl Fitter {
                         format!("split round {round}: {k} clusters")
                     });
                     self.stage = if round == SPLIT_ROUNDS {
-                        Stage::Done
+                        Stage::Waves { round: 1 }
                     } else {
                         Stage::Split { round: round + 1 }
                     };
@@ -700,10 +921,11 @@ impl Fitter {
                 }
             }
             Stage::Split { round } => {
-                let splits = split(p, &mut self.labels, o.split_dip, self.min_size);
+                let penalty = cluster_penalty(p.d, p.n(), o.penalty);
+                let splits = split_all(p, &mut self.labels, penalty, self.min_size, &mut self.rng);
                 self.message = format!("Split check {round}: {splits} clusters split");
                 if splits == 0 {
-                    self.stage = Stage::Done;
+                    self.stage = Stage::Waves { round: 1 };
                 } else {
                     self.log
                         .push(format!("split round {round}: {splits} splits"));
@@ -713,11 +935,41 @@ impl Fitter {
                     };
                 }
             }
+            Stage::Waves { round } => {
+                let clusters = self.model.clusters.len() + self.rules.len();
+                let noise = self.features.as_ref().map_or(1., |f| f.noise);
+                let rules = local_splits(
+                    &self.sample,
+                    &mut self.labels,
+                    clusters,
+                    noise,
+                    o.penalty,
+                    self.min_size,
+                    &mut self.rng,
+                );
+                let n = rules.len();
+                self.rules.extend(rules);
+                self.message = format!("Local split check {round}: {n} clusters split");
+                self.progress = 0.95 + 0.05 * round as f32 / WAVE_ROUNDS as f32;
+                if n > 0 {
+                    self.log.push(format!(
+                        "local splits {round}: {n} by each cluster's own components"
+                    ));
+                }
+                self.stage = if n == 0 || round == WAVE_ROUNDS {
+                    Stage::Done
+                } else {
+                    Stage::Waves { round: round + 1 }
+                };
+            }
             Stage::Done => {}
         }
         if self.done() {
             self.progress = 1.;
-            self.message = format!("Found {} clusters", self.model.clusters.len());
+            self.message = format!(
+                "Found {} clusters",
+                self.model.clusters.len() + self.rules.len()
+            );
         }
         self.done()
     }
@@ -726,6 +978,7 @@ impl Fitter {
             dims: self.p.d,
             features: self.features.expect("fit finished"),
             model: self.model,
+            rules: self.rules,
             log: self.log,
         }
     }
@@ -803,13 +1056,10 @@ pub struct AutocutBuilder {
     sampled: Vec<u32>,
     ranges: Vec<u32>,
     sample: Vec<u8>,
-    fitter: Option<Fitter>,
-    fitted: Option<Fitted>,
-    /// Per member, in order: its cluster, or `None` for noise.
-    raw: Vec<Option<usize>>,
-    /// The fit's latest message, then its log, one line each.
-    text: String,
-    /// Per member, once finished: 0 for noise, then clusters from 1 by size.
+    divider: Option<divisive::Divider>,
+    /// Per member, in order: its features (`autocut_project`).
+    features: Vec<f32>,
+    /// Per member, as published: 0 for noise, then clusters from 1.
     pub(crate) labels: Option<Vec<u16>>,
 }
 impl AutocutBuilder {
@@ -881,22 +1131,8 @@ pub unsafe extern "C" fn autocut_shift(b: *const AutocutBuilder) -> u32 {
     (*b).shift as u32
 }
 #[no_mangle]
-pub extern "C" fn autocut_new(
-    spikes: usize,
-    sample: usize,
-    start: usize,
-    merge_dip: f32,
-    split_dip: f32,
-    ppca: usize,
-) -> *mut AutocutBuilder {
-    let options = Options {
-        sample: sample.clamp(1000, 100_000),
-        start_clusters: start.clamp(2, 200),
-        merge_dip: merge_dip.clamp(0., 2.),
-        split_dip: split_dip.clamp(0., 1.),
-        ppca: (ppca > 0).then_some(ppca.min(8)),
-        ..Options::default()
-    };
+pub extern "C" fn autocut_new(spikes: usize) -> *mut AutocutBuilder {
+    let options = Options::default();
     let mut b = AutocutBuilder {
         members: None,
         groups: vec![],
@@ -906,10 +1142,8 @@ pub extern "C" fn autocut_new(
         options,
         spikes,
         sample: vec![],
-        fitter: None,
-        fitted: None,
-        raw: Vec::with_capacity(spikes),
-        text: String::new(),
+        divider: None,
+        features: vec![],
         labels: None,
     };
     b.plan();
@@ -948,7 +1182,6 @@ impl AutocutBuilder {
                 _ => self.ranges.extend([i, 1]),
             }
         }
-        self.raw = Vec::with_capacity(self.count());
     }
 }
 /// How many records the auto-cut covers: every record, or its group's (see
@@ -986,89 +1219,81 @@ pub unsafe extern "C" fn autocut_sample(
             .extend_from_slice(&data[(i as usize - first) * 216..][..216]);
     }
 }
-/// Run the fit's next short step; returns 1 when the fit is done. Between steps,
-/// `autocut_text` and `autocut_progress` describe it.
+/// Fit features to the sample and start the divisive cut (see `divisive::Divider`);
+/// then `autocut_project` every member. Returns the number of features.
 #[no_mangle]
-pub unsafe extern "C" fn autocut_step(b: *mut AutocutBuilder) -> u32 {
+pub unsafe extern "C" fn autocut_begin(b: *mut AutocutBuilder) -> u32 {
     let b = &mut *b;
-    if b.fitted.is_some() {
-        return 1;
-    }
-    let fitter = b
-        .fitter
-        .get_or_insert_with(|| Fitter::new(std::mem::take(&mut b.sample), &b.options));
-    let done = fitter.step();
-    b.text = std::iter::once(fitter.message.as_str())
-        .chain(fitter.log.iter().map(|l| l.as_str()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if done {
-        b.fitted = b.fitter.take().map(Fitter::finish);
-    }
-    done as u32
+    let divider = divisive::Divider::new(&std::mem::take(&mut b.sample), &b.options);
+    let d = divider.dims();
+    b.divider = Some(divider);
+    b.features = Vec::with_capacity(b.count() * d);
+    d as u32
 }
-/// The fit's approximate fraction done.
+/// Keep the features of the members among records starting at record `first`, in
+/// file order, so the cut can be relabelled without reading the file again.
 #[no_mangle]
-pub unsafe extern "C" fn autocut_progress(b: *const AutocutBuilder) -> f32 {
-    let b = &*b;
-    match (&b.fitter, &b.fitted) {
-        (_, Some(_)) => 1.,
-        (Some(f), _) => f.progress,
-        _ => 0.,
-    }
-}
-/// UTF-8 text: the fit's latest message, then a line per finished stage.
-#[no_mangle]
-pub unsafe extern "C" fn autocut_text(b: *const AutocutBuilder) -> *const u8 {
-    let b = &*b;
-    b.text.as_ptr()
-}
-#[no_mangle]
-pub unsafe extern "C" fn autocut_text_len(b: *const AutocutBuilder) -> usize {
-    let b = &*b;
-    b.text.len()
-}
-/// The number of clusters found, once the fit is done.
-#[no_mangle]
-pub unsafe extern "C" fn autocut_clusters(b: *const AutocutBuilder) -> u32 {
-    (*b).fitted.as_ref().map_or(0, |f| f.clusters() as u32)
-}
-/// Label the members among records starting at record `first`, in file order.
-#[no_mangle]
-pub unsafe extern "C" fn autocut_label(
+pub unsafe extern "C" fn autocut_project(
     b: *mut AutocutBuilder,
     first: usize,
     p: *const u8,
     bytes: usize,
 ) {
     let b = &mut *b;
-    let Some(f) = &b.fitted else { return };
+    let Some(divider) = &b.divider else { return };
     let data = std::slice::from_raw_parts(p, bytes);
-    let Some(members) = &b.members else {
-        f.assign(data, &mut b.raw);
-        return;
+    let mut x = vec![0.; divider.dims()];
+    let mut keep = |record: usize| {
+        divider.project(data, record, &mut x);
+        b.features.extend(x.iter().map(|&v| v as f32));
     };
     let end = first + bytes / 216;
-    let from = members.partition_point(|&i| (i as usize) < first);
-    for &i in &members[from..] {
-        if i as usize >= end {
-            break;
+    match &b.members {
+        None => (first..end).for_each(|i| keep(i - first)),
+        Some(members) => {
+            let from = members.partition_point(|&i| (i as usize) < first);
+            for &i in &members[from..] {
+                if i as usize >= end {
+                    break;
+                }
+                keep(i as usize - first);
+            }
         }
-        f.assign(&data[(i as usize - first) * 216..][..216], &mut b.raw);
     }
 }
-/// Number the clusters by size once every record is labelled; 0 if records are
-/// missing.
+/// Split once more; returns 1 if a split was made, 0 once no split pays.
 #[no_mangle]
-pub unsafe extern "C" fn autocut_finish(b: *mut AutocutBuilder) -> u32 {
+pub unsafe extern "C" fn autocut_split(b: *mut AutocutBuilder) -> u32 {
+    (*b).divider.as_mut().is_some_and(|d| d.step()) as u32
+}
+/// Label every member with the cut so far, for `command_autocut`: clusters numbered
+/// from 1 in the order they were made (stable while the cut grows) or, if `by_size`
+/// is nonzero, by size, largest first. Returns the clusters, or 0 if the members'
+/// features aren't all kept yet.
+#[no_mangle]
+pub unsafe extern "C" fn autocut_publish(b: *mut AutocutBuilder, by_size: u32) -> u32 {
     let b = &mut *b;
-    let Some(f) = &b.fitted else { return 0 };
-    if b.raw.len() != b.count() {
+    let Some(divider) = &b.divider else { return 0 };
+    let d = divider.dims();
+    if b.features.len() != b.count() * d {
         return 0;
     }
-    b.labels = Some(number(&b.raw, f.clusters()));
-    b.raw = vec![];
-    1
+    let (mut x, mut z) = (vec![0.; d], vec![0.; d]);
+    let raw: Vec<Option<usize>> = b
+        .features
+        .chunks_exact(d)
+        .map(|f| {
+            x.iter_mut().zip(f).for_each(|(x, &v)| *x = v as f64);
+            divider.assign(&x, &mut z)
+        })
+        .collect();
+    let clusters = divider.clusters();
+    b.labels = Some(if by_size != 0 {
+        number(&raw, clusters)
+    } else {
+        raw.iter().map(|l| l.map_or(0, |k| k as u16 + 1)).collect()
+    });
+    clusters as u32
 }
 #[no_mangle]
 pub unsafe extern "C" fn autocut_free(b: *mut AutocutBuilder) {
@@ -1127,7 +1352,7 @@ mod tests {
 
     /// A finished cut of `members` (empty for every record) giving `found`.
     fn finished(spikes: usize, members: &[u32], found: &[u16]) -> Box<AutocutBuilder> {
-        let mut b = unsafe { Box::from_raw(autocut_new(spikes, 1000, 10, 0.8, 0.7, 2)) };
+        let mut b = unsafe { Box::from_raw(autocut_new(spikes)) };
         b.members = (!members.is_empty()).then(|| members.to_vec());
         b.labels = Some(found.to_vec());
         b

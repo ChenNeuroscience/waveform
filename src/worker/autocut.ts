@@ -3,34 +3,22 @@
 import { streamFile, copyU32, type Core } from "./wasm";
 import { AUTOCUT_MIN_SPIKES } from "../types";
 
-export interface AutocutOptions {
-  /** Records sampled for fitting. */
-  samples: number;
-  /** Pieces in the initial over-clustering. */
-  start: number;
-  /** Merge pieces whose dip is shallower than this (0–1). */
-  mergeDip: number;
-  /** Split clusters whose dip is deeper than this (0–1). */
-  splitDip: number;
-  /** Directions of variation per cluster; 0 for full covariance. */
-  ppca: number;
-}
-
-/** Fits an automatic cut to one group of a recording's spikes and labels each of them,
- * into a new builder handle for `command_autocut`. `select` points the handle at the
- * group (see `selectAutocut`). The caller frees the handle with `autocut_free`. */
-export async function runAutocut(
+/** Prepares a live cut of one group of a recording's spikes (see `Divider` in
+ * core/src/autocut/divisive.rs), into a new builder handle: `select` points it at the
+ * group (see `selectAutocut`), a sample of the group's waveforms fits its features, and
+ * one pass over the file keeps every member's features, so the cut can then grow and be
+ * relabelled without reading the file again. The caller frees the handle with
+ * `autocut_free`. */
+export async function prepareAutocut(
   w: Core,
   recording: { n: number; file: File; offset: number },
-  o: AutocutOptions,
   group: number,
   select: (cut: number) => Promise<void>,
   check: () => void,
-  /** `log` has a line per finished fitting stage. */
-  progress: (fraction: number, message: string, log?: string[]) => void,
+  progress: (fraction: number, message: string) => void,
 ): Promise<number> {
   const { n, file, offset } = recording;
-  const cut = w.autocut_new(n, o.samples, o.start, o.mergeDip, o.splitDip, o.ppca);
+  const cut = w.autocut_new(n);
   try {
     await select(cut);
     const spikes = w.autocut_spikes(cut);
@@ -40,13 +28,6 @@ export async function runAutocut(
       );
     }
     const ranges = copyU32(w, w.autocut_ranges(cut), w.autocut_ranges_len(cut));
-    // Share the bar by rough cost: the fit passes over its sample some tens of times,
-    // labelling passes over the group's spikes once, and sampling reads little.
-    let sampled = 0;
-    for (let i = 1; i < ranges.length; i += 2) {
-      sampled += ranges[i];
-    }
-    const fitShare = (0.95 * 40 * sampled) / (40 * sampled + spikes);
     for (let i = 0; i < ranges.length; i += 2) {
       check();
       const [first, count] = ranges.subarray(i, i + 2);
@@ -61,22 +42,12 @@ export async function runAutocut(
           w.autocut_sample(cut, first + at / 216, p, bytes);
         },
       );
-      progress((0.05 * (i + 2)) / ranges.length, "Sampling waveforms…");
+      progress((0.3 * (i + 2)) / ranges.length, "Sampling waveforms…");
     }
-    // The fit runs in short steps, yielding between them so progress reaches the page
-    // and a cancel request (see `check`) is seen.
-    let done = false;
-    while (!done) {
-      check();
-      done = !!w.autocut_step(cut);
-      const text = new TextDecoder().decode(
-        new Uint8Array(w.memory.buffer, w.autocut_text(cut), w.autocut_text_len(cut)),
-      );
-      const [message, ...log] = text.split("\n");
-      progress(0.05 + fitShare * w.autocut_progress(cut), message, log);
-      await new Promise((resolve) => setTimeout(resolve));
-    }
-    const clusters = w.autocut_clusters(cut);
+    check();
+    progress(0.3, "Finding features…");
+    await new Promise((resolve) => setTimeout(resolve));
+    w.autocut_begin(cut);
     await streamFile(
       w,
       file,
@@ -85,18 +56,11 @@ export async function runAutocut(
       32768 * 216,
       (p, bytes, at) => {
         check();
-        w.autocut_label(cut, at / 216, p, bytes);
+        w.autocut_project(cut, at / 216, p, bytes);
       },
-      (fraction) =>
-        progress(
-          0.05 + fitShare + fraction * (0.95 - fitShare),
-          `Labelling spikes into ${clusters} clusters…`,
-        ),
+      (fraction) => progress(0.4 + 0.6 * fraction, `Reading group ${group}'s spikes…`),
     );
     check();
-    if (!w.autocut_finish(cut)) {
-      throw new Error("Incomplete auto-cut.");
-    }
     return cut;
   } catch (error) {
     w.autocut_free(cut);

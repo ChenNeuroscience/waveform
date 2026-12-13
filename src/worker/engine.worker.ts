@@ -29,7 +29,7 @@ import {
 } from "./compute";
 import { openStore, put } from "./history";
 import { streamFile, copyU8, withU16, withF32, type Core } from "./wasm";
-import { autocutDescription, runAutocut } from "./autocut";
+import { autocutDescription, prepareAutocut } from "./autocut";
 import { Superseded } from "./protocol";
 import { readHeader, type RecordingHeader } from "./recording";
 import type { RequestType, WorkerMessage, WorkerResult } from "./protocol";
@@ -68,6 +68,49 @@ let active: Session | undefined;
 const dbPromise = openStore();
 let latestAnalysisBatch = "";
 let splitState: { source: number; channel: number; sample: number; threshold: number } | undefined;
+/** A live auto-cut (see the autocut request): its builder handle, the group it cuts,
+ * the session it belongs to, its clusters so far, the groups its preview gives them
+ * (besides the group itself) and whether it has stopped splitting. */
+interface LiveCut {
+  handle: number;
+  group: number;
+  session: string;
+  clusters: number;
+  groups: number[];
+  done: boolean;
+}
+let liveCut: LiveCut | undefined;
+/** Drops the live auto-cut, if any, and the preview it showed in `s`. */
+function dropAutocut(w: Core, s: Session) {
+  if (liveCut) {
+    w.autocut_free(liveCut.handle);
+    if (liveCut.session === s.key) {
+      s.preview = undefined;
+    }
+    liveCut = undefined;
+  }
+}
+/** Shows the live cut so far in `s` as a preview: a patch on top of the history, not
+ * yet recorded. Clusters keep the numbers they were made with, so tiles stay put. */
+async function previewAutocut(w: Core, s: Session, cut: LiveCut) {
+  cut.clusters = w.autocut_publish(cut.handle, 0);
+  const id = crypto.randomUUID();
+  const { changed, patch } = await command(
+    w,
+    inputs(s, { recording: source(s, false), patch: id }),
+    () => w.command_autocut(cut.handle, cut.group),
+  );
+  s.preview = changed ? { id, patch, changed } : undefined;
+  cut.groups = changed
+    ? [
+        ...new Uint16Array(
+          w.memory.buffer,
+          w.autocut_groups(cut.handle),
+          w.autocut_groups_len(cut.handle),
+        ),
+      ]
+    : [];
+}
 let currentHeaders: Record<string, Header> = {};
 // Amplitudes and timestamps never change for a recording, so they are sent only
 // when the recording changes; client.ts reattaches them to later views.
@@ -518,20 +561,15 @@ async function handle(m: WorkerMessage): Promise<WorkerResult<RequestType>> {
     const cells =
       m.action === "sort"
         ? []
-        : m.action === "autocut"
-          ? [m.group]
-          : m.action === "merge" || m.action === "swap"
-            ? [m.source, m.dest]
-            : [m.dest];
+        : m.action === "merge" || m.action === "swap"
+          ? [m.source, m.dest]
+          : [m.dest];
     if (!cells.every((n) => Number.isInteger(n) && n >= 0 && n < 1024)) {
       throw new Error("Cells must be 0–1023.");
     }
     const id = crypto.randomUUID();
     let settings = defaultSettings;
     let run: () => number;
-    let autocut: number | undefined;
-    let description = m.description;
-    let autocutResult: ViewMessage["autocut"];
     if (m.action === "polygon" || m.action === "paint") {
       // PCA edits name the PCA they were drawn on (see the features request).
       const pca = m.featureKey?.startsWith(`${r.key}|pca:`)
@@ -591,61 +629,94 @@ async function handle(m: WorkerMessage): Promise<WorkerResult<RequestType>> {
         );
     } else if (m.action === "sort") {
       run = () => w.command_sort();
-    } else if (m.action === "autocut") {
-      const o = m.options;
-      const valid = [o.samples, o.start, o.mergeDip, o.splitDip, o.ppca].every(
-        (v) => Number.isFinite(v) && v >= 0,
-      );
-      if (!valid) {
-        throw new Error("Invalid auto-cut settings.");
-      }
-      const check = () => {
-        if (autocutCancelled) {
-          throw new Superseded("Auto-cut cancelled.");
-        }
-      };
-      const handle = await runAutocut(
-        w,
-        recordings.get(s.asset)!,
-        o,
-        m.group,
-        (cut) => selectAutocut(w, inputs(s, { settings }), cut, m.group),
-        check,
-        (f, message, log) => progress(m.id, f, message, log),
-      );
-      autocut = handle;
-      run = () => w.command_autocut(handle, m.group);
     } else {
       const { source: from, dest } = m;
       run = () => w.command_relabel(from, dest, m.action === "swap" ? 1 : 0);
     }
+    const { changed, patch } = await command(w, inputs(s, { settings, patch: id }), run);
+    if (changed) {
+      s = await record(s, { id, description: m.description, changed }, patch, m.newCut);
+    }
+    return view(w, s);
+  }
+  if (m.type === "autocut") {
     try {
-      const { changed, patch } = await command(w, inputs(s, { settings, patch: id }), run);
-      if (autocut !== undefined && m.action === "autocut") {
+      if (m.phase === "start") {
+        dropAutocut(w, s);
+        if (!Number.isInteger(m.group) || m.group < 0 || m.group >= 1024) {
+          throw new Error("Cells must be 0–1023.");
+        }
+        const handle = await prepareAutocut(
+          w,
+          r,
+          m.group,
+          (cut) => selectAutocut(w, inputs(s, { recording: source(s, false) }), cut, m.group),
+          () => {
+            if (autocutCancelled) {
+              throw new Superseded("Auto-cut cancelled.");
+            }
+          },
+          (f, message) => progress(m.id, f, message),
+        );
+        liveCut = { handle, group: m.group, session: s.key, clusters: 1, groups: [], done: false };
+        await previewAutocut(w, s, liveCut);
+      } else if (m.phase === "step") {
+        if (!liveCut || liveCut.session !== s.key) {
+          throw new Error("No auto-cut is running.");
+        }
+        // Split for a moment, then show the cut so far.
+        const until = performance.now() + 250;
+        do {
+          liveCut.done = !w.autocut_split(liveCut.handle);
+        } while (!liveCut.done && performance.now() < until);
+        await previewAutocut(w, s, liveCut);
+      } else if (m.phase === "finish" && liveCut && liveCut.session === s.key) {
+        const cut = liveCut;
+        s.preview = undefined;
+        // The recorded cut numbers its clusters by size, largest first.
+        w.autocut_publish(cut.handle, 1);
+        const id = crypto.randomUUID();
+        const { changed, patch } = await command(
+          w,
+          inputs(s, { recording: source(s, false), patch: id }),
+          () => w.command_autocut(cut.handle, cut.group),
+        );
         const groups = [
           ...new Uint16Array(
             w.memory.buffer,
-            w.autocut_groups(autocut),
-            w.autocut_groups_len(autocut),
+            w.autocut_groups(cut.handle),
+            w.autocut_groups_len(cut.handle),
           ),
         ];
-        description = autocutDescription(m.group, groups);
-        autocutResult = {
-          group: m.group,
-          groups,
-          shift: w.autocut_shift(autocut),
-          summary: changed ? description : `Auto-cut found nothing to split in group ${m.group}.`,
+        const description = autocutDescription(cut.group, groups);
+        const shift = w.autocut_shift(cut.handle);
+        if (changed) {
+          s = await record(s, { id, description, changed }, patch, m.newCut);
+        }
+        dropAutocut(w, s);
+        s.revision++;
+        return {
+          ...(await view(w, s)),
+          autocut: { group: cut.group, groups, shift },
         };
+      } else {
+        dropAutocut(w, s);
       }
-      if (changed) {
-        s = await record(s, { id, description, changed }, patch, m.newCut);
-      }
-    } finally {
-      if (autocut !== undefined) {
-        w.autocut_free(autocut);
-      }
+      s.revision++;
+      return {
+        ...(await view(w, s)),
+        autocutLive: liveCut && {
+          group: liveCut.group,
+          clusters: liveCut.clusters,
+          groups: liveCut.groups,
+          done: liveCut.done,
+        },
+      };
+    } catch (error) {
+      dropAutocut(w, s);
+      s.revision++;
+      throw error;
     }
-    return { ...(await view(w, s)), autocut: autocutResult };
   }
   if (m.type === "undo" || m.type === "redo") {
     const from = m.type === "undo" ? s.undo : s.redo;
@@ -698,7 +769,7 @@ self.onmessage = (event: MessageEvent) => {
     autocutCancelled = true;
     return;
   }
-  if (m.type === "edit" && m.action === "autocut") {
+  if (m.type === "autocut" && m.phase === "start") {
     autocutCancelled = false;
   }
   if (m.type === "init") {

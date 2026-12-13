@@ -70,6 +70,7 @@ export function Toolbar(p: {
   /** Renumber groups by spike count, most first. */
   onSort: () => void;
   /** Cut automatically; offered only while every spike is in group 0. */
+  /** Start an auto-cut, or stop or continue the live one (as X does). */
   onAutocut: () => void;
   canAutocut: boolean;
   /** Start a swap of two groups, both boxes empty. */
@@ -135,7 +136,7 @@ export function Toolbar(p: {
       <button
         title={
           p.canAutocut
-            ? "Auto-cut a group: cluster its spikes automatically (PCA features, k-means over-clustering, unimodality merges, mixture-of-PPCA refinement). With several groups, pick one, or press X over its tile [X]"
+            ? "Auto-cut: cluster spikes automatically (PCA features, divisive Gaussian-mixture splits by EM and BIC) [X]"
             : "Auto-cut needs spikes to cut"
         }
         aria-label="Auto-cut"

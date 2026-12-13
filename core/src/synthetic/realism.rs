@@ -27,13 +27,13 @@ pub(super) const CONNECTION: usize = 2;
 /// Peak trigger rate (Hz) of each artefact kind during an episode, at `artefacts` 1.
 const PEAK_RATE: [f32; 3] = [150., 40., 30.];
 /// Weak far-population spikes per record, at `background` 1.
-pub(super) const BACKGROUND_PER_RECORD: f64 = 1.5;
+pub(super) const BACKGROUND_PER_RECORD: f64 = 4.;
 /// Chance that each fast-spiking partner overlaps a record, at `background` 1.
 pub(super) const PARTNER_OVERLAP: f32 = 0.05;
 pub(super) const POOL: usize = 48;
 pub(super) const PARTNERS: usize = 2;
 /// Per-record noise RMS before its log-normal variation and the recording gain.
-pub const NOISE_RMS: f32 = 5.5;
+pub const NOISE_RMS: f32 = 8.0;
 /// Sample rate of the spike records.
 const RATE: f32 = 48000.;
 /// Detection threshold, before the recording gain: four times the noise RMS. A record

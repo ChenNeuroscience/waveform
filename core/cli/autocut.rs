@@ -7,7 +7,7 @@
 use clap::Parser;
 use regex_lite::Regex;
 use std::{collections::HashMap, path::PathBuf, time::Instant};
-use waveform_core::autocut::{autocut, oracle, Options};
+use waveform_core::autocut::{autocut, divisive::divide, number, oracle, Fitted, Options, Outcome};
 
 #[derive(Parser)]
 #[command(name = "autocut")]
@@ -20,20 +20,17 @@ struct Args {
     /// Most PCA features.
     #[arg(long, default_value_t = Options::default().max_dims)]
     dims: usize,
-    /// Records used for fitting.
+    /// Records used for fitting (see `Options` in core/src/autocut.rs for the trade-off).
     #[arg(long, default_value_t = Options::default().sample)]
     sample: usize,
     /// Pieces in the initial over-clustering.
     #[arg(long, default_value_t = Options::default().start_clusters)]
     start: usize,
-    /// Merge when the dip between two pieces is shallower than this (0-1).
-    #[arg(long, default_value_t = Options::default().merge_dip)]
-    merge_dip: f32,
-    /// Split when the dip along a cluster's main direction is deeper than this (0-1).
-    #[arg(long, default_value_t = Options::default().split_dip)]
-    split_dip: f32,
+    /// Separation needed to keep two clusters apart, as a multiple of BIC's penalty.
+    #[arg(long, default_value_t = Options::default().penalty)]
+    penalty: f32,
     /// Directions of variation per cluster; 0 for full covariance.
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = 0)]
     ppca: usize,
     #[arg(long, default_value_t = 1)]
     seed: u64,
@@ -41,6 +38,10 @@ struct Args {
     /// any cut could do with these features.
     #[arg(long)]
     oracle: bool,
+    /// Cut divisively (one split at a time, as holding X does) and print the score
+    /// after every split.
+    #[arg(long)]
+    divisive: bool,
     /// Print every neuron, not just the summary.
     #[arg(long)]
     verbose: bool,
@@ -102,6 +103,43 @@ fn truth(file: &std::path::Path) -> Option<Truth> {
     Some(Truth { labels, kinds })
 }
 
+/// Neurons isolated (recall and precision at least 0.8), mean F1 over neurons, and
+/// clusters found.
+fn score(t: &Truth, labels: &[u16]) -> (usize, f64, usize) {
+    let mut overlap: HashMap<(usize, u16), usize> = HashMap::new();
+    let mut truth_size: HashMap<usize, usize> = HashMap::new();
+    let mut cluster_size: HashMap<u16, usize> = HashMap::new();
+    for (&tl, &c) in t.labels.iter().zip(labels) {
+        *overlap.entry((tl, c)).or_default() += 1;
+        *truth_size.entry(tl).or_default() += 1;
+        *cluster_size.entry(c).or_default() += 1;
+    }
+    let neurons: Vec<usize> = t
+        .kinds
+        .iter()
+        .filter(|(l, (_, snr))| snr.is_some() && truth_size.contains_key(l))
+        .map(|(&l, _)| l)
+        .collect();
+    let (mut isolated, mut f1_sum) = (0, 0.);
+    for &l in &neurons {
+        let (best, hit) = overlap
+            .iter()
+            .filter(|((tl, c), _)| *tl == l && *c > 0)
+            .map(|((_, c), &v)| (*c, v))
+            .max_by_key(|&(_, v)| v)
+            .unwrap_or((0, 0));
+        if hit == 0 {
+            continue;
+        }
+        let recall = hit as f64 / truth_size[&l] as f64;
+        let precision = hit as f64 / cluster_size[&best] as f64;
+        f1_sum += 2. * recall * precision / (recall + precision);
+        isolated += (recall >= 0.8 && precision >= 0.8) as usize;
+    }
+    let clusters = cluster_size.keys().filter(|&&c| c > 0).count();
+    (isolated, f1_sum / neurons.len().max(1) as f64, clusters)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a = Args::parse();
     let bytes = std::fs::read(&a.file)?;
@@ -110,8 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_dims: a.dims,
         sample: a.sample,
         start_clusters: a.start,
-        merge_dip: a.merge_dip,
-        split_dip: a.split_dip,
+        penalty: a.penalty,
         ppca: (a.ppca > 0).then_some(a.ppca),
         seed: a.seed,
     };
@@ -120,6 +157,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let outcome = match (&found, a.oracle) {
         (Some(t), true) => oracle(data, &t.labels, &options),
         (None, true) => return Err("--oracle needs truth beside the recording".into()),
+        _ if a.divisive => {
+            let n = data.len() / 216;
+            let label = |f: &Fitted| {
+                let mut raw = Vec::with_capacity(n);
+                f.assign(data, &mut raw);
+                number(&raw, f.clusters())
+            };
+            let fitted = divide(data, &options, |splits, f| {
+                if let Some(t) = &found {
+                    let (isolated, f1, clusters) = score(t, &label(f));
+                    eprintln!(
+                        "  {splits:>3} splits, {:5.2} s: {isolated} isolated, mean F1 {f1:.3}, {clusters} clusters",
+                        clock.elapsed().as_secs_f64()
+                    );
+                }
+            });
+            Outcome {
+                labels: label(&fitted),
+                dims: fitted.dims,
+                log: fitted.log,
+            }
+        }
         _ => autocut(data, &options),
     };
     let elapsed = clock.elapsed();

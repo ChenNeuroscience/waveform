@@ -127,6 +127,7 @@ export function TileWall({
   splitPoint,
   swap,
   picking = false,
+  cutting = null,
   headerEdits,
   egfNum,
   timeLabels,
@@ -157,6 +158,9 @@ export function TileWall({
   swap: SwapState | null;
   /** An auto-cut waits on a group: a click picks the tile. */
   picking?: boolean;
+  /** A live auto-cut's groups (the group it cuts and those its clusters take so far),
+   * marked while other tiles fade, as for a split. */
+  cutting?: number[] | null;
   headerEdits: HeaderEdits;
   /** The selected `.egf` file, for tile phase plots. */
   egfNum: number;
@@ -638,8 +642,9 @@ export function TileWall({
           )}
           {visible.map((cell, i) => {
             const a = analysisFor(cell);
-            // The split pair or copy selection is marked; other tiles fade.
-            const marked = isSplitTile(cell) || !!copying?.includes(cell);
+            // The split pair, auto-cut groups or copy selection is marked; other tiles fade.
+            const marked =
+              isSplitTile(cell) || !!cutting?.includes(cell) || !!copying?.includes(cell);
             const marker = splitMarker(cell);
             const dragOrigin = gestures.dragging === cell || gestures.settling?.source === cell;
             return (
@@ -649,7 +654,7 @@ export function TileWall({
                   selected: selected === cell,
                   "swap-source": swapping.includes(cell),
                   "merge-target": gestures.target === cell,
-                  "tile-muted": (!!splitPoint || !!copying) && !marked,
+                  "tile-muted": (!!splitPoint || !!cutting || !!copying) && !marked,
                   "tile-marked": marked && !(copying && copyingPath),
                   "drag-origin": dragOrigin,
                 })}

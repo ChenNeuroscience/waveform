@@ -44,6 +44,14 @@ export interface ShortcutContext {
   autocutGroup: (group: number) => void;
   /** Auto-cut as the toolbar button does (X over no tile): the lone group, or pick one. */
   startAutocut: () => void;
+  /** An auto-cut is live: growing, or a draft. Other keys wait. */
+  autocutLive: boolean;
+  /** The live cut has stopped growing and waits as a draft. */
+  autocutDraft: boolean;
+  stopAutocut: () => void;
+  continueAutocut: () => void;
+  acceptAutocut: () => void;
+  discardAutocut: () => void;
   /** Renumber groups by spike count, most first. */
   sortGroups: () => void;
   closePane: () => void;
@@ -223,6 +231,23 @@ export function useShortcuts(context: ShortcutContext) {
         }
         return;
       }
+      if (c.autocutLive) {
+        e.preventDefault();
+        // Growing: X or Enter stops it as a draft. A draft: X grows it again, Enter
+        // accepts it. Esc discards either.
+        if (e.key === "Escape") {
+          c.discardAutocut();
+        } else if (e.repeat) {
+          // Ignored.
+        } else if (!c.autocutDraft && (e.key === "Enter" || e.key.toLowerCase() === "x")) {
+          c.stopAutocut();
+        } else if (c.autocutDraft && e.key === "Enter") {
+          c.acceptAutocut();
+        } else if (c.autocutDraft && e.key.toLowerCase() === "x") {
+          c.continueAutocut();
+        }
+        return;
+      }
       if (c.autocutPending) {
         e.preventDefault();
         if (e.key === "Escape") {
@@ -317,6 +342,8 @@ export function useShortcuts(context: ShortcutContext) {
       }
     };
     addEventListener("keydown", key);
-    return () => removeEventListener("keydown", key);
+    return () => {
+      removeEventListener("keydown", key);
+    };
   }, []);
 }

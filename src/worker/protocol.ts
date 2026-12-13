@@ -1,4 +1,3 @@
-import type { AutocutOptions } from "./autocut";
 /** The worker request protocol: each request type's payload and result, shared by
  * the client (client.ts) and the worker (engine.worker.ts) so a renamed request or
  * field fails to compile rather than at runtime. */
@@ -52,9 +51,17 @@ export type EditRequest = Session & {
     | ({ action: "polygon"; dest: number } & RegionEdit)
     /** Renumber cells 1 and up by spike count, most first; cell 0 stays. */
     | { action: "sort" }
-    /** Cut `group`'s spikes automatically: noise stays in `group`, clusters take the
-     * lowest unused cells, largest first (see `AutocutBuilder::apply`). */
-    | { action: "autocut"; group: number; options: AutocutOptions }
+  );
+/** A live auto-cut of one group, shown as it grows and recorded as one edit: "start"
+ * prepares it (reading the file), each "step" splits for a moment and previews the cut
+ * so far, "finish" records it (noise stays in the group, clusters go just after it,
+ * largest first; see `AutocutBuilder::apply`) and "cancel" drops it. */
+export type AutocutRequest = Session &
+  (
+    | { phase: "start"; group: number }
+    | { phase: "step" }
+    | { phase: "finish"; newCut?: NewCut }
+    | { phase: "cancel" }
   );
 export type SplitRequest = Session &
   (
@@ -153,6 +160,7 @@ export interface Requests {
   view: [Session, ViewData];
   edit: [EditRequest, ViewData];
   split: [SplitRequest, ViewData];
+  autocut: [AutocutRequest, ViewData];
   undo: [Session, ViewData];
   redo: [Session, ViewData];
   export: [Session & { format: "cut" | "clu"; trial: string }, Blob];
