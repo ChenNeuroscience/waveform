@@ -3,12 +3,12 @@
 import { streamFile, copyU32, type Core } from "./wasm";
 import { AUTOCUT_MIN_SPIKES } from "../types";
 
-/** Prepares a live cut of one group of a recording's spikes (see `Divider` in
- * core/src/autocut/divisive.rs), into a new builder handle: `select` points it at the
- * group (see `selectAutocut`), a sample of the group's waveforms fits its features, and
- * one pass over the file keeps every member's features, so the cut can then grow and be
- * relabelled without reading the file again. The caller frees the handle with
- * `autocut_free`. */
+/** Prepares a live cut of one group of a recording's spikes into a new builder
+ * handle: `select` points it at the group (see `selectAutocut`), a sample of the
+ * group's waveforms fits its features (`dims` of them; the cut worker splits the
+ * sample's, see `Divider` in core/src/autocut/divisive.rs), and one pass over the file
+ * keeps every member's features, so any model the cut worker posts can label them
+ * without reading the file again. The caller frees the handle with `autocut_free`. */
 export async function prepareAutocut(
   w: Core,
   recording: { n: number; file: File; offset: number },
@@ -16,7 +16,7 @@ export async function prepareAutocut(
   select: (cut: number) => Promise<void>,
   check: () => void,
   progress: (fraction: number, message: string) => void,
-): Promise<number> {
+): Promise<{ handle: number; dims: number }> {
   const { n, file, offset } = recording;
   const cut = w.autocut_new(n);
   try {
@@ -47,7 +47,7 @@ export async function prepareAutocut(
     check();
     progress(0.3, "Finding features…");
     await new Promise((resolve) => setTimeout(resolve));
-    w.autocut_begin(cut);
+    const dims = w.autocut_begin(cut);
     await streamFile(
       w,
       file,
@@ -61,7 +61,7 @@ export async function prepareAutocut(
       (fraction) => progress(0.4 + 0.6 * fraction, `Reading group ${group}'s spikes…`),
     );
     check();
-    return cut;
+    return { handle: cut, dims };
   } catch (error) {
     w.autocut_free(cut);
     throw error;

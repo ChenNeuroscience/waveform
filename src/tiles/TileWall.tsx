@@ -200,9 +200,12 @@ export function TileWall({
   const [height, setHeight] = useState(800);
   const [width, setWidth] = useState(800);
 
-  // The visible tiles' analyses, by cell: references to what is on screen, kept only while
-  // shown. The version re-renders when they change.
-  const held = useRef(new Map<number, AnalysisData>());
+  // The visible tiles' analyses, by the spikes analysed (see membershipKey), as the
+  // compute graph keys them: a tile shows the analysis of its current spikes, whatever
+  // group number they had when analysed, so a renumbering (sort, swap or auto-cut)
+  // never blanks a plot. References to what is on screen, kept only while shown. The
+  // version re-renders when they change.
+  const held = useRef(new Map<string, AnalysisData>());
   const [analysisVersion, setAnalysisVersion] = useState(0);
 
   // Hover glow and post-edit jiggle overlays, drawn in the page layer.
@@ -265,11 +268,8 @@ export function TileWall({
     ...(shown.ac ? (["ac"] as const) : []),
     ...(shown.phase ? (["phase"] as const) : []),
   ];
-  /** A cell's held analysis, if it was made from the cell's current spikes. */
-  const analysisFor = (cell: number) => {
-    const a = held.current.get(cell);
-    return a?.membership === membershipKey(data, cell) ? a : undefined;
-  };
+  /** The held analysis of a cell's current spikes, if any. */
+  const analysisFor = (cell: number) => held.current.get(membershipKey(data, cell));
   const gestures = useTileGestures({
     splitSource: splitPoint?.source,
     grab: grabMode,
@@ -409,12 +409,15 @@ export function TileWall({
         if (!current) {
           return;
         }
-        // Each keeps the membership the worker actually analysed, which can differ from
-        // this render's data if an edit was processed first (see analysisFor).
-        const next = new Map<number, AnalysisData>();
+        // Each is held by the spikes the worker actually analysed, which can differ from
+        // this render's data if an edit was processed first (see analysisFor), and keeps
+        // the parts already held for those spikes.
+        const next = new Map<string, AnalysisData>();
         for (const result of results) {
-          const previous = held.current.get(result.cell);
-          next.set(result.cell, reuseParts(previous ?? null, result));
+          if (result.membership) {
+            const previous = held.current.get(result.membership) ?? null;
+            next.set(result.membership, reuseParts(previous, result));
+          }
         }
         held.current = next;
         setAnalysisVersion((v) => v + 1);

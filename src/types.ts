@@ -270,11 +270,12 @@ const PART_FIELDS: Record<AnalysisPart, (keyof AnalysisData)[]> = {
  * parts see the same arrays and needn't redraw. `held` itself if nothing changed.
  */
 export function reuseParts(held: AnalysisData | null, next: AnalysisData): AnalysisData {
-  if (!held || held.cell !== next.cell) {
+  // Equal part keys mean identical values, whichever cell either was of.
+  if (!held) {
     return next;
   }
   const merged: Record<string, unknown> = { ...next };
-  let changed = held.membership !== next.membership;
+  let changed = held.membership !== next.membership || held.cell !== next.cell;
   for (const part of ANALYSIS_PARTS) {
     const key = next.keys[part];
     if (key && key === held.keys[part]) {

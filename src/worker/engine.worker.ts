@@ -28,7 +28,8 @@ import {
   type RecordingSource,
 } from "./compute";
 import { openStore, put } from "./history";
-import { streamFile, copyU8, withU16, withF32, type Core } from "./wasm";
+import { streamFile, copyU8, withU8, withU16, withF32, type Core } from "./wasm";
+import type { CutModel, CutWorkerMessage } from "./cut-protocol";
 import { autocutDescription, prepareAutocut } from "./autocut";
 import { Superseded } from "./protocol";
 import { readHeader, type RecordingHeader } from "./recording";
@@ -61,6 +62,8 @@ interface Session {
 const recordings = new Map<string, Recording>();
 const sessions = new Map<string, Session>();
 let wasmPromise: Promise<Core>;
+/** The compiled module, which the cut worker instantiates too. */
+let wasmModule: Promise<WebAssembly.Module>;
 let latestLoad = 0;
 let latestCopy = 0;
 let latestFeatures = 0;
@@ -68,21 +71,76 @@ let active: Session | undefined;
 const dbPromise = openStore();
 let latestAnalysisBatch = "";
 let splitState: { source: number; channel: number; sample: number; threshold: number } | undefined;
-/** A live auto-cut (see the autocut request): its builder handle, the group it cuts,
- * the session it belongs to, its clusters so far, the groups its preview gives them
- * (besides the group itself) and whether it has stopped splitting. */
+/** A live auto-cut (see the autocut request): its builder handle, its number with the
+ * cut worker, the group it cuts, the session it belongs to, its clusters so far, the
+ * groups its preview gives them (besides the group itself), the splits shown and
+ * whether it has stopped splitting. The cut worker's newest model waits in `latest`,
+ * and `wake` resolves whoever waits for one; `failed` is set if the worker fails. */
 interface LiveCut {
   handle: number;
+  id: number;
   group: number;
   session: string;
   clusters: number;
   groups: number[];
+  shown: number;
   done: boolean;
+  latest?: CutModel;
+  wake?: () => void;
+  failed?: string;
 }
 let liveCut: LiveCut | undefined;
+let cutCount = 0;
+let pauseCount = 0;
+/** The auto-cut's splitting worker (cut.worker.ts), started on first use. */
+let cutWorker: Worker | undefined;
+function cutter() {
+  if (!cutWorker) {
+    cutWorker = new Worker(new URL("./cut.worker.ts", import.meta.url), { type: "module" });
+    const wake = (cut: LiveCut) => {
+      const resolve = cut.wake;
+      cut.wake = undefined;
+      resolve?.();
+    };
+    cutWorker.onmessage = (e: MessageEvent<CutModel>) => {
+      if (liveCut && e.data.cut === liveCut.id) {
+        liveCut.latest = e.data;
+        wake(liveCut);
+      }
+    };
+    cutWorker.onerror = (e) => {
+      e.preventDefault();
+      if (liveCut) {
+        liveCut.failed = e.message || "The auto-cut worker failed.";
+        wake(liveCut);
+      }
+    };
+  }
+  return cutWorker;
+}
+function tellCutter(m: CutWorkerMessage, transfer: Transferable[] = []) {
+  cutter().postMessage(m, transfer);
+}
+/** The cut worker's newest model once `ok` accepts it. */
+async function nextModel(cut: LiveCut, ok: (m: CutModel) => boolean): Promise<CutModel> {
+  while (!(cut.latest && ok(cut.latest))) {
+    if (cut.failed) {
+      throw new Error(cut.failed);
+    }
+    await new Promise<void>((resolve) => (cut.wake = resolve));
+  }
+  return cut.latest;
+}
+/** Takes model `m` from the cut worker as the cut so far. */
+function takeModel(w: Core, cut: LiveCut, m: CutModel) {
+  withU8(w, m.model, (p, n) => w.autocut_model(cut.handle, p, n));
+  cut.shown = m.splits;
+  cut.done = m.done;
+}
 /** Drops the live auto-cut, if any, and the preview it showed in `s`. */
 function dropAutocut(w: Core, s: Session) {
   if (liveCut) {
+    tellCutter({ type: "free", cut: liveCut.id });
     w.autocut_free(liveCut.handle);
     if (liveCut.session === s.key) {
       s.preview = undefined;
@@ -91,9 +149,10 @@ function dropAutocut(w: Core, s: Session) {
   }
 }
 /** Shows the live cut so far in `s` as a preview: a patch on top of the history, not
- * yet recorded. Clusters keep the numbers they were made with, so tiles stay put. */
+ * yet recorded, numbering clusters by size, largest first, as recorded, so accepting
+ * the cut records this very patch. */
 async function previewAutocut(w: Core, s: Session, cut: LiveCut) {
-  cut.clusters = w.autocut_publish(cut.handle, 0);
+  cut.clusters = w.autocut_publish(cut.handle, 1);
   const id = crypto.randomUUID();
   const { changed, patch } = await command(
     w,
@@ -646,7 +705,7 @@ async function handle(m: WorkerMessage): Promise<WorkerResult<RequestType>> {
         if (!Number.isInteger(m.group) || m.group < 0 || m.group >= 1024) {
           throw new Error("Cells must be 0–1023.");
         }
-        const handle = await prepareAutocut(
+        const { handle, dims } = await prepareAutocut(
           w,
           r,
           m.group,
@@ -658,29 +717,53 @@ async function handle(m: WorkerMessage): Promise<WorkerResult<RequestType>> {
           },
           (f, message) => progress(m.id, f, message),
         );
-        liveCut = { handle, group: m.group, session: s.key, clusters: 1, groups: [], done: false };
-        await previewAutocut(w, s, liveCut);
-      } else if (m.phase === "step") {
-        if (!liveCut || liveCut.session !== s.key) {
+        const cut: LiveCut = {
+          handle,
+          id: ++cutCount,
+          group: m.group,
+          session: s.key,
+          clusters: 1,
+          groups: [],
+          shown: -1,
+          done: false,
+        };
+        liveCut = cut;
+        // The cut worker splits the sample's features; it starts paused, with the
+        // group as one cluster.
+        const points = copyU8(w, w.autocut_points(handle), w.autocut_points_len(handle));
+        tellCutter(
+          {
+            type: "start",
+            cut: cut.id,
+            module: await wasmModule,
+            dims,
+            points,
+          },
+          [points.buffer],
+        );
+        takeModel(w, cut, await nextModel(cut, () => true));
+        await previewAutocut(w, s, cut);
+      } else if (m.phase === "step" || m.phase === "pause") {
+        const cut = liveCut;
+        if (!cut || cut.session !== s.key) {
           throw new Error("No auto-cut is running.");
         }
-        // Split for a moment, then show the cut so far.
-        const until = performance.now() + 250;
-        do {
-          liveCut.done = !w.autocut_split(liveCut.handle);
-        } while (!liveCut.done && performance.now() < until);
-        await previewAutocut(w, s, liveCut);
+        if (m.phase === "step" && !cut.done) {
+          // The worker splits on while this shows the newest cut it has made.
+          tellCutter({ type: "run", cut: cut.id });
+          takeModel(w, cut, await nextModel(cut, (n) => n.splits > cut.shown || n.done));
+        } else if (m.phase === "pause" && !cut.done) {
+          // Stop it, and show exactly the cut it stopped at.
+          const token = ++pauseCount;
+          tellCutter({ type: "pause", cut: cut.id, token });
+          takeModel(w, cut, await nextModel(cut, (n) => n.paused === token));
+        }
+        await previewAutocut(w, s, cut);
       } else if (m.phase === "finish" && liveCut && liveCut.session === s.key) {
         const cut = liveCut;
+        // The cut shown is recorded as it is (see `previewAutocut`).
+        const { id, patch, changed } = s.preview ?? { id: "", patch: new Uint8Array(), changed: 0 };
         s.preview = undefined;
-        // The recorded cut numbers its clusters by size, largest first.
-        w.autocut_publish(cut.handle, 1);
-        const id = crypto.randomUUID();
-        const { changed, patch } = await command(
-          w,
-          inputs(s, { recording: source(s, false), patch: id }),
-          () => w.command_autocut(cut.handle, cut.group),
-        );
         const groups = [
           ...new Uint16Array(
             w.memory.buffer,
@@ -773,13 +856,14 @@ self.onmessage = (event: MessageEvent) => {
     autocutCancelled = false;
   }
   if (m.type === "init") {
-    wasmPromise = fetch(m.url)
-      .then(async (r) => {
-        if (!r.ok) {
-          throw new Error("Rust/Wasm module missing; run npm run build:wasm.");
-        }
-        return WebAssembly.instantiate(await WebAssembly.compile(await r.arrayBuffer()), {});
-      })
+    wasmModule = fetch(m.url).then(async (r) => {
+      if (!r.ok) {
+        throw new Error("Rust/Wasm module missing; run npm run build:wasm.");
+      }
+      return WebAssembly.compile(await r.arrayBuffer());
+    });
+    wasmPromise = wasmModule
+      .then((module) => WebAssembly.instantiate(module, {}))
       .then((x) => x.exports as Core);
     return;
   }
