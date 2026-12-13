@@ -10,6 +10,7 @@
 //! This module is called only by the trusted worker wrapper; raw ABI functions are not a
 //! public input API.
 use std::slice;
+pub mod autocut;
 mod cache;
 mod commands;
 mod compute;

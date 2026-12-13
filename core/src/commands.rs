@@ -192,6 +192,31 @@ fn needs(axis: usize) -> Needs {
         Needs::Features
     }
 }
+/// Applies an automatic cut of group `group` (see `AutocutBuilder::apply`).
+/// Point the auto-cut `b` at the spikes in `group` at the staged history; then
+/// `autocut_spikes` says how many.
+#[no_mangle]
+pub unsafe extern "C" fn command_autocut_group(
+    b: *mut crate::autocut::AutocutBuilder,
+    group: u16,
+) -> i32 {
+    match staged_request().call::<Labels>() {
+        Ok(labels) => {
+            (*b).select(&labels[..], group);
+            0
+        }
+        Err(missing) => status(Err(missing)) as i32,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn command_autocut(
+    b: *mut crate::autocut::AutocutBuilder,
+    group: u16,
+) -> i32 {
+    command(Needs::Labels, |e| {
+        (*b).apply(&mut e.labels, group, crate::MAX_CELLS)
+    })
+}
 /// Splits cell `source` at a channel's sample: spikes above `threshold` become a new cell
 /// numbered just after it, and higher cells move up. Reads the source's waveforms (or, for a
 /// very large cell, the sample column) from the file once; later thresholds and samples of

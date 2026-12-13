@@ -112,27 +112,33 @@ pub(crate) struct Pca {
     pub(crate) ready: bool,
 }
 
+/// Which records to sample: `samples` of `spikes` as (first, count) pairs. Small blocks
+/// avoid thousands of tiny file reads; stratifying over the whole recording includes
+/// drift, and seeded jitter avoids periodic bias.
+pub(crate) fn sample_plan(spikes: usize, samples: usize) -> Vec<u32> {
+    let samples = samples.min(spikes);
+    let mut ranges = vec![];
+    if samples == spikes && spikes > 0 {
+        ranges.extend([0, spikes as u32]);
+    } else if samples > 0 {
+        let blocks = samples.div_ceil(32);
+        let extra = spikes - samples;
+        let skipped = |block: usize| (block as u64 * extra as u64 / blocks as u64) as usize;
+        for block in 0..blocks {
+            let count = (samples - block * 32).min(32);
+            let gap = skipped(block + 1) - skipped(block);
+            let jitter = (crate::waves::mix(block as u64 ^ 0x706361) % (gap + 1) as u64) as usize;
+            let first = block * 32 + skipped(block) + jitter;
+            ranges.extend([first as u32, count as u32]);
+        }
+    }
+    ranges
+}
+
 impl Pca {
     fn new(spikes: usize, limit: usize) -> Self {
         let samples = spikes.min(limit.clamp(4, 20_000));
-        let mut ranges = vec![];
-        if samples == spikes && spikes > 0 {
-            ranges.extend([0, spikes as u32]);
-        } else if samples > 0 {
-            // Small blocks avoid thousands of tiny file reads. Stratifying over
-            // the full recording includes drift; seeded jitter avoids periodic bias.
-            let blocks = samples.div_ceil(32);
-            let extra = spikes - samples;
-            let skipped = |block: usize| (block as u64 * extra as u64 / blocks as u64) as usize;
-            for block in 0..blocks {
-                let count = (samples - block * 32).min(32);
-                let gap = skipped(block + 1) - skipped(block);
-                let jitter =
-                    (crate::waves::mix(block as u64 ^ 0x706361) % (gap + 1) as u64) as usize;
-                let first = block * 32 + skipped(block) + jitter;
-                ranges.extend([first as u32, count as u32]);
-            }
-        }
+        let ranges = sample_plan(spikes, samples);
         Self {
             ranges,
             samples,

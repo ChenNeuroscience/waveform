@@ -9,6 +9,7 @@ import { Notice } from "./shell/Notice";
 import { FileInputs } from "./shell/FileInputs";
 import { Divider, usePaneLayout } from "./shell/panes";
 import { pickSwapGroup, SwapPrompt } from "./tiles/SwapPrompt";
+import { AutocutPrompt } from "./tiles/AutocutPrompt";
 import { TilePrompt } from "./tiles/TilePrompt";
 import type { DragComparison } from "./tiles/tile-gestures";
 import { FloatingWindow } from "./shell/FloatingWindow";
@@ -22,8 +23,9 @@ import { PanelTopOpen } from "lucide-react";
 import { CutDownloads, cutDownloadKey, writeCutDrag } from "./app/cut-downloads";
 import { clearPreferences, usePreference, restoreSettings } from "./preferences";
 import { useRecordingHistory, type RecordingSelection } from "./app/navigation";
-import { request } from "./worker/client";
+import { cancelAutocut, request } from "./worker/client";
 import {
+  AUTOCUT_MIN_SPIKES,
   fileId,
   type Header,
   type HeaderEdits,
@@ -33,6 +35,7 @@ import {
   type Tetrode,
   type CutFile,
   type ViewData,
+  type ViewMessage,
   type PlotMode,
   type SplitPoint,
   type SwapState,
@@ -40,7 +43,7 @@ import {
   type FeatureMode,
   type FeatureProjection,
 } from "./types";
-import { Superseded, type EditRequest } from "./worker/protocol";
+import { Superseded, type AutocutRequest, type EditRequest } from "./worker/protocol";
 import { TOOL_PANELS, type PanelContext, type PanelName } from "./shell/panels";
 import { headersChanged } from "./shell/header-edits";
 import { useShortcuts } from "./app/shortcuts";
@@ -583,8 +586,12 @@ export default function App() {
   }, [cut?.id, cut?.revision, busy, splitPoint]);
   // Edits and undo/redo of the active cut; the first edit of an original also
   // names the new local cut.
-  const operation = async (type: "edit" | "undo" | "redo", payload: Partial<EditRequest> = {}) => {
-    if (!ready) {
+  const operation = async (
+    type: "edit" | "undo" | "redo" | "autocut",
+    payload: Partial<EditRequest> | Partial<AutocutRequest> = {},
+  ) => {
+    // A live auto-cut owns the cut until it is kept or discarded.
+    if (!ready || (liveControl.current && type !== "autocut")) {
       return;
     }
     setSwap(null);
@@ -593,15 +600,25 @@ export default function App() {
     setHoverCell(null);
     setBusy(true);
     setProgress(0);
-    setMessage(type === "edit" ? "Updating cut and saving undo…" : `${type}…`);
+    setMessage(
+      type === "edit"
+        ? "Updating cut and saving undo…"
+        : type === "autocut"
+          ? "Auto-cut…"
+          : `${type}…`,
+    );
     try {
       const d = await request(
         type,
         {
           session: data!.session,
-          ...(type === "edit" && !cut?.local ? { newCut: newCut() } : {}),
+          ...((type === "edit" ||
+            (type === "autocut" && "phase" in payload && payload.phase === "finish")) &&
+          !cut?.local
+            ? { newCut: newCut() }
+            : {}),
           ...payload,
-        } as EditRequest,
+        } as EditRequest & AutocutRequest,
         (p, m) => {
           if (generation === loadGen.current) {
             setProgress(p);
@@ -611,9 +628,12 @@ export default function App() {
       );
       if (generation === loadGen.current) {
         adopt(d);
-        return d as ViewData;
+        return d as ViewData & Pick<ViewMessage, "autocut" | "autocutLive">;
       }
     } catch (e) {
+      if (e instanceof Superseded) {
+        return;
+      }
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       if (generation === loadGen.current) {
@@ -772,6 +792,156 @@ export default function App() {
       });
     }
   };
+  // Cut one group automatically (core/src/autocut/divisive.rs), live: the cut grows
+  // a split at a time, shown as it goes, and is recorded as one edit. Holding X (or the
+  // toolbar button) grows it until release; a quick tap grows it until no split pays,
+  // and X or Enter keeps it sooner. Escape discards it. Noise stays in the group and
+  // clusters go just after it. With one group holding spikes the button cuts it;
+  // otherwise a group is picked (as for a swap) or cut from under the pointer with X.
+  const filled = data ? [...data.counts.keys()].filter((n) => data.counts[n] > 0) : [];
+  // The group typed or picked for a pending auto-cut; null when none is pending.
+  const [autocutPick, setAutocutPick] = useState<string | null>(null);
+  // The live auto-cut, for its status line: null when none runs; clusters is null
+  // while it reads the file. A draft has stopped growing and waits to be continued,
+  // accepted or discarded; done means no further split pays. tooFew (the group's
+  // spikes) is set when the group is too small to cut at all.
+  const [live, setLive] = useState<{
+    group: number;
+    clusters: number | null;
+    groups: number[];
+    draft: boolean;
+    done: boolean;
+    tooFew?: number;
+  } | null>(null);
+  // The live cut's controls, read by its loop: whether to stop growing (into a draft)
+  // or discard it, and, for a draft, the choice it waits on.
+  type AutocutChoice = "continue" | "accept" | "discard";
+  interface AutocutControl {
+    stop: boolean;
+    cancel: boolean;
+    decide: ((choice: AutocutChoice) => void) | null;
+  }
+  const liveControl = useRef<AutocutControl | null>(null);
+  // X (or the button) starts a cut, which grows until stopped or no split pays.
+  const autocut = async (group: number) => {
+    setAutocutPick(null);
+    if (!ready || !data || liveControl.current) {
+      return;
+    }
+    setSwap(null);
+    setGrabMode(false);
+    const control: AutocutControl = {
+      stop: false,
+      cancel: false,
+      decide: null,
+    };
+    liveControl.current = control;
+    const spikes = data.counts[group] ?? 0;
+    try {
+      if (spikes < AUTOCUT_MIN_SPIKES) {
+        // Too few to cut: said in the cut's own prompt, which waits to be closed.
+        setLive({ group, clusters: 1, groups: [], draft: true, done: true, tooFew: spikes });
+        await new Promise<AutocutChoice>((resolve) => (control.decide = resolve));
+        return;
+      }
+      setLive({ group, clusters: null, groups: [], draft: false, done: false });
+      let d = await operation("autocut", {
+        phase: "start",
+        group,
+      });
+      // Grow until released, stopped or no split pays, then wait as a draft: continuing
+      // grows it again, as a fresh press would.
+      for (;;) {
+        while (d?.autocutLive) {
+          const { clusters, groups, done } = d.autocutLive;
+          const draft = done || control.stop || control.cancel;
+          setLive({ group, clusters, groups, draft, done });
+          if (draft) {
+            break;
+          }
+          d = await operation("autocut", { phase: "step" });
+        }
+        if (!d) {
+          // Failed or cancelled while reading: the worker has dropped it.
+          return;
+        }
+        const choice = control.cancel
+          ? "discard"
+          : await new Promise<AutocutChoice>((resolve) => (control.decide = resolve));
+        control.decide = null;
+        if (choice === "discard") {
+          await operation("autocut", { phase: "cancel" });
+          return;
+        }
+        if (choice === "accept") {
+          break;
+        }
+      }
+      const result = await operation("autocut", { phase: "finish" });
+      const made = result?.autocut;
+      if (result && made) {
+        // Groups above the cut one moved up to make room; select its largest cluster.
+        const remap = (n: number) => (n > group ? n + made.shift : n);
+        setCell(remap);
+        setDest(remap);
+        setSources(made.groups.length ? [made.groups[0]] : [group]);
+        setTileFeedback({
+          id: crypto.randomUUID(),
+          session: result.session,
+          revision: result.revision,
+          cells: made.groups,
+        });
+      }
+    } finally {
+      liveControl.current = null;
+      setLive(null);
+    }
+  };
+  // Stop the live cut so far, as a draft (X or Enter while it grows).
+  const stopAutocut = () => {
+    if (liveControl.current) {
+      liveControl.current.stop = true;
+    }
+  };
+  // Grow a draft again (X, or its Continue button).
+  const continueAutocut = () => {
+    const control = liveControl.current;
+    if (control?.decide && !live?.done) {
+      control.stop = false;
+      control.decide("continue");
+    }
+  };
+  // Accept a draft; one that found nothing just closes.
+  const acceptAutocut = () =>
+    liveControl.current?.decide?.((live?.clusters ?? 0) > 1 ? "accept" : "discard");
+  const discardAutocut = () => {
+    const control = liveControl.current;
+    if (control?.decide) {
+      control.decide("discard");
+    } else if (control) {
+      control.cancel = true;
+      cancelAutocut();
+    }
+  };
+  // The toolbar button, like X: stops a growing cut or continues a draft; otherwise
+  // cuts the lone group straight away, or picks one.
+  const startAutocut = () => {
+    if (live) {
+      if (live.draft) {
+        continueAutocut();
+      } else {
+        stopAutocut();
+      }
+      return;
+    }
+    setGrabMode(false);
+    setSwap(null);
+    if (filled.length === 1) {
+      autocut(filled[0]);
+    } else {
+      setAutocutPick("");
+    }
+  };
   // A brush or lasso stroke; `invert` (a right-button stroke) moves the spikes outside it.
   const polygon = (
     points: number[],
@@ -850,6 +1020,16 @@ export default function App() {
     toggleToolbar: () => setToolbar(!toolbar),
     exportCut: () => exportCut(),
     cancelSwap: () => setSwap(null),
+    autocutPending: autocutPick !== null,
+    cancelAutocut: () => setAutocutPick(null),
+    autocutGroup: autocut,
+    startAutocut: () => filled.length > 0 && startAutocut(),
+    autocutLive: !!live,
+    autocutDraft: !!live?.draft,
+    stopAutocut,
+    continueAutocut,
+    acceptAutocut,
+    discardAutocut,
     startSwap: (n) => {
       setGrabMode(false);
       setCell(n);
@@ -1033,12 +1213,12 @@ export default function App() {
     onMerge: mergeCells,
     onWaveSplit: previewSplit,
     onPopOut: popOut,
-    onSwapGroup: pickSwapTile,
+    onPickGroup: (cell) => (autocutPick !== null ? autocut(cell) : pickSwapTile(cell)),
     onCopyToggle: copyMode.toggle,
   };
   return (
     <div
-      className={`app desktop-app ${grabMode ? "grab-mode" : ""} ${splitPoint ? "splitting" : ""} ${focused ? "" : "unfocused"}`}
+      className={`app desktop-app ${grabMode ? "grab-mode" : ""} ${splitPoint || live ? "splitting" : ""} ${focused ? "" : "unfocused"}`}
       data-ready={ready ? "true" : "false"}
       onDragOver={dragOver}
       onDragLeave={(e) => !e.relatedTarget && setDrag(false)}
@@ -1068,8 +1248,11 @@ export default function App() {
               onResetSettings={resetSettings}
               onOperation={operation}
               onSort={sortGroups}
+              onAutocut={startAutocut}
+              canAutocut={filled.length > 0}
               onSwap={() => {
                 setGrabMode(false);
+                setAutocutPick(null);
                 setSwap({ groups: ["", ""], active: 0 });
               }}
               onPanel={setPane}
@@ -1168,6 +1351,61 @@ export default function App() {
             </div>
             <Divider part="columns" onDrag={panes.dragDivider} />
             <section className="right-workspace">
+              {live && (
+                <TilePrompt
+                  label="Auto-cut"
+                  instructions={
+                    live.clusters === null
+                      ? `Reading group ${live.group} for auto-cut… Esc cancels.`
+                      : live.draft
+                        ? live.tooFew !== undefined
+                          ? `Group ${live.group} has ${live.tooFew} spike${live.tooFew === 1 ? "" : "s"}; auto-cut needs at least ${AUTOCUT_MIN_SPIKES}.`
+                          : live.done && live.clusters <= 1
+                            ? `Auto-cut found nothing to split in group ${live.group}.`
+                            : `Auto-cut of group ${live.group}: ${live.clusters} cluster${live.clusters === 1 ? "" : "s"}${
+                                live.done ? "; no further split pays." : "."
+                              }`
+                        : `Auto-cutting group ${live.group}: ${live.clusters} cluster${live.clusters === 1 ? "" : "s"} so far. ${"X stops, Esc discards."}`
+                  }
+                >
+                  {live.draft && (
+                    <div>
+                      {!live.done && (
+                        <button
+                          type="button"
+                          title="Split further, until stopped or no split pays [X]"
+                          onClick={continueAutocut}
+                        >
+                          Continue [X]
+                        </button>
+                      )}
+                      {(live.clusters ?? 0) > 1 ? (
+                        <>
+                          <button type="button" onClick={acceptAutocut}>
+                            Accept [Enter]
+                          </button>
+                          <button type="button" onClick={discardAutocut}>
+                            Discard [Esc]
+                          </button>
+                        </>
+                      ) : (
+                        <button type="button" onClick={discardAutocut}>
+                          Close [Esc]
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </TilePrompt>
+              )}
+              {autocutPick !== null && data && (
+                <AutocutPrompt
+                  value={autocutPick}
+                  counts={data.counts}
+                  onChange={setAutocutPick}
+                  onCut={autocut}
+                  onCancel={() => setAutocutPick(null)}
+                />
+              )}
               {swap && data && (
                 <SwapPrompt
                   state={swap}
@@ -1219,6 +1457,8 @@ export default function App() {
                   copying={copyMode.cells}
                   copyingPath={copyMode.kind === "path"}
                   {...{ data, settings, trial, shown, splitPoint, swap, grabMode, headerEdits }}
+                  picking={autocutPick !== null}
+                  cutting={live && [live.group, ...live.groups]}
                   egfNum={egfNum}
                   // While the timeline is on, a rate map for each row ticked in its pane.
                   timeLabels={

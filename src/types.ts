@@ -37,6 +37,8 @@ export interface Trial {
   /** Those files named for the trial, such as a log file time labels can read. */
   auxFiles?: File[];
 }
+/** Spikes a group needs before auto-cut will fit it. */
+export const AUTOCUT_MIN_SPIKES = 200;
 export const RENDERING_MODES = ["fixed", "density", "drift"] as const;
 export type RenderingMode = (typeof RENDERING_MODES)[number];
 export interface Settings {
@@ -162,7 +164,15 @@ export interface ViewData {
 }
 /** A worker view: features/times are sent only when the recording changes. */
 export type ViewMessage = Omit<ViewData, "features" | "times"> &
-  Partial<Pick<ViewData, "features" | "times">>;
+  Partial<Pick<ViewData, "features" | "times">> & {
+    /** After an auto-cut of `group` is recorded: the groups its clusters went to,
+     * largest first, how far the groups above `group` moved up to make room, and what
+     * it did, in words. */
+    autocut?: { group: number; groups: number[]; shift: number };
+    /** While an auto-cut of `group` grows: its clusters so far, and whether no further
+     * split pays. */
+    autocutLive?: { group: number; clusters: number; groups: number[]; done: boolean };
+  };
 /** The animal's path, shared by every cell; sent once per position settings. */
 export interface Trajectory {
   /** Its key in the worker's compute graph: equal keys mean an identical path. */

@@ -104,7 +104,7 @@ function classNames(base: string, flags: Record<string, boolean>) {
   return [base, ...Object.keys(flags).filter((name) => flags[name])].join(" ");
 }
 /** What tile gestures do: select, hover, drag-compare and merge, start or adjust
- * a waveform split, pop a tile out, or pick the partner of a pending swap. */
+ * a waveform split, pop a tile out, or pick a group for a pending swap or auto-cut. */
 export interface TileActions {
   onSelect: (n: number) => void;
   onHover: (n: number | null) => void;
@@ -112,7 +112,8 @@ export interface TileActions {
   onMerge: (a: number, b: number) => void;
   onWaveSplit: (n: number, ch: number, t: number, v: number) => void;
   onPopOut: (n: number, x: number, y: number) => void;
-  onSwapGroup: (group: number) => void;
+  /** A tile clicked while a swap or auto-cut waits on a group. */
+  onPickGroup: (group: number) => void;
   /** Add or remove a cell from the copy-mode selection. */
   onCopyToggle: (cell: number) => void;
 }
@@ -125,6 +126,8 @@ export function TileWall({
   shown,
   splitPoint,
   swap,
+  picking = false,
+  cutting = null,
   headerEdits,
   egfNum,
   timeLabels,
@@ -140,7 +143,7 @@ export function TileWall({
     onMerge,
     onWaveSplit,
     onPopOut,
-    onSwapGroup,
+    onPickGroup,
     onCopyToggle,
   },
   ref,
@@ -153,6 +156,11 @@ export function TileWall({
   shown: VisiblePlots;
   splitPoint: SplitPoint | null;
   swap: SwapState | null;
+  /** An auto-cut waits on a group: a click picks the tile. */
+  picking?: boolean;
+  /** A live auto-cut's groups (the group it cuts and those its clusters take so far),
+   * marked while other tiles fade, as for a split. */
+  cutting?: number[] | null;
   headerEdits: HeaderEdits;
   /** The selected `.egf` file, for tile phase plots. */
   egfNum: number;
@@ -265,7 +273,7 @@ export function TileWall({
   const gestures = useTileGestures({
     splitSource: splitPoint?.source,
     grab: grabMode,
-    busy: busy || !!swap || !!copying,
+    busy: busy || !!swap || picking || !!copying,
     scope: `${scope}|${tileStride}|${columns}`,
     onSelect,
     onCompare,
@@ -538,16 +546,17 @@ export function TileWall({
       y: waveFrameTop + waveY(point.threshold) * waveFrameHeight,
     };
   };
-  // While a swap is pending or in copy mode, a click picks the tile instead of acting.
+  // While a swap or auto-cut is pending or in copy mode, a click picks the tile
+  // instead of acting.
   const pressTile = (e: React.PointerEvent<HTMLElement>, cell: number) => {
-    if (swap || copying) {
+    if (swap || picking || copying) {
       e.preventDefault();
       return;
     }
     gestures.begin(e, cell);
   };
   const clickTileCapture = (e: React.MouseEvent, cell: number) => {
-    if (!swap && !copying) {
+    if (!swap && !picking && !copying) {
       return;
     }
     e.preventDefault();
@@ -555,7 +564,7 @@ export function TileWall({
     if (copying) {
       onCopyToggle(cell);
     } else {
-      onSwapGroup(cell);
+      onPickGroup(cell);
     }
   };
   const enterTile = (cell: number) => {
@@ -570,6 +579,36 @@ export function TileWall({
       onHover(null);
     }
   };
+  // Where the pointer last was. An edit can put another tile (or none) under a still
+  // pointer, which the browser reports only once it moves; so after each new view, the
+  // tile under it is hovered again. (Tracked on the window: an overlay such as the
+  // auto-cut dialog makes the wall see the pointer leave.)
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    const move = (e: PointerEvent) => (pointer.current = { x: e.clientX, y: e.clientY });
+    addEventListener("pointermove", move);
+    return () => removeEventListener("pointermove", move);
+  }, []);
+  useEffect(() => {
+    const p = pointer.current;
+    const wall = scroller.current?.getBoundingClientRect();
+    if (!p || !wall || p.x < wall.left || p.x > wall.right || p.y < wall.top || p.y > wall.bottom) {
+      return;
+    }
+    // Look under any overlay still closing, such as the auto-cut dialog.
+    const tile = document
+      .elementsFromPoint(p.x, p.y)
+      .map((el) => el.closest<HTMLElement>(".cell-tile"))
+      .find((el) => el);
+    const cell = tile?.dataset.cell;
+    if (cell !== undefined) {
+      enterTile(Number(cell));
+    } else if (hovered !== null) {
+      leaveTile();
+    }
+    // Only a new view moves tiles under the pointer.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data]);
   return (
     <div
       className="tile-wall"
@@ -603,8 +642,9 @@ export function TileWall({
           )}
           {visible.map((cell, i) => {
             const a = analysisFor(cell);
-            // The split pair or copy selection is marked; other tiles fade.
-            const marked = isSplitTile(cell) || !!copying?.includes(cell);
+            // The split pair, auto-cut groups or copy selection is marked; other tiles fade.
+            const marked =
+              isSplitTile(cell) || !!cutting?.includes(cell) || !!copying?.includes(cell);
             const marker = splitMarker(cell);
             const dragOrigin = gestures.dragging === cell || gestures.settling?.source === cell;
             return (
@@ -614,7 +654,7 @@ export function TileWall({
                   selected: selected === cell,
                   "swap-source": swapping.includes(cell),
                   "merge-target": gestures.target === cell,
-                  "tile-muted": (!!splitPoint || !!copying) && !marked,
+                  "tile-muted": (!!splitPoint || !!cutting || !!copying) && !marked,
                   "tile-marked": marked && !(copying && copyingPath),
                   "drag-origin": dragOrigin,
                 })}

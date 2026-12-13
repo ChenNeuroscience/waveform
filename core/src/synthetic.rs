@@ -4,6 +4,9 @@
 //! raw tetrode and .cut files. Every file is a random-access byte range, so the browser can
 //! synthesise multi-GB recordings only when read and the `synthetic` CLI (core/cli)
 //! can write the same bytes to disk.
+mod realism;
+use realism::{Background, Episodes, Neuron, Variant, ARTEFACTS, FRAME, LEN, PRE, WINDOW};
+pub use realism::{Realism, NOISE_RMS, THRESHOLD};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -27,39 +30,17 @@ fn theta(t: f64) -> f64 {
     tau * (7.3 * t - 0.4 * 37. / tau * (tau * t / 37.).cos())
 }
 const NOISE: usize = 1 << 16;
-/// Template samples per channel: 50 plus one edge copy at each end, so sub-sample
-/// jitter interpolation reads contiguous slices without clamping.
-const PADDED: usize = 52;
+/// Template samples per channel: the generation window plus one sample each side, so
+/// sub-sample jitter interpolation reads contiguous slices. Sample `k` is at time
+/// `k - FRAME - 1`.
+const PADDED: usize = WINDOW + 2;
 const TEMPLATE: usize = 4 * PADDED;
-/// Unit-RMS background noise shared by every recording: Gaussian white noise through
-/// the acquisition band-pass (two 6 kHz low-pass poles, one 300 Hz high-pass pole at
-/// 48 kHz), so it is smooth over a few samples like real filtered tetrode noise.
-/// Spikes read random windows of it, keeping generation one lookup per sample.
+/// Unit-RMS background noise shared by every recording, with a shaped spectrum (see
+/// [`realism::shaped_noise`]). Spikes read random windows of it, keeping generation one
+/// lookup per sample.
 fn noise_table() -> &'static [f32] {
     static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let tau = std::f64::consts::TAU;
-        let (low, high) = (
-            1. - (-tau * 6000. / 48000.).exp(),
-            1. - (-tau * 300. / 48000.).exp(),
-        );
-        let (mut a, mut b, mut slow) = (0., 0., 0.);
-        let mut out: Vec<f64> = (0..NOISE + 4096)
-            .map(|i| {
-                let u1 = (hash(i as u32 * 2 + 1) as f64 + 1.) / 4294967297.;
-                let u2 = hash(i as u32 * 2 + 2) as f64 / 4294967296.;
-                let white = (-2. * u1.ln()).sqrt() * (tau * u2).cos();
-                a += (white - a) * low;
-                b += (a - b) * low;
-                slow += (b - slow) * high;
-                b - slow
-            })
-            .skip(4096) // Discard the filters' start-up transient.
-            .collect();
-        let rms = (out.iter().map(|v| v * v).sum::<f64>() / NOISE as f64).sqrt();
-        out.iter_mut().for_each(|v| *v /= rms);
-        out.into_iter().map(|v| v as f32).collect()
-    })
+    TABLE.get_or_init(|| realism::shaped_noise(NOISE))
 }
 fn unit(x: u32) -> f32 {
     x as f32 / 4294967296.
@@ -247,7 +228,18 @@ pub struct Synthetic {
     modulation: Vec<[f32; 4]>,
     /// Spikes before each position tick; tick t holds starts[t]..starts[t + 1].
     starts: Vec<u32>,
-    waves: Vec<i8>,
+    /// Per neuron and variant, 4 channels of PADDED samples.
+    waves: Vec<f32>,
+    neurons: Vec<Neuron>,
+    background: Background,
+    episodes: Episodes,
+    realism: Realism,
+    /// Recording gain: the experimenter sets it so the strongest neuron's peak nearly
+    /// fills the ADC's ±127 range. Noise and artefacts are amplified with it.
+    gain: f32,
+    /// Per label, the chance that one of its events crosses threshold; firing rates are
+    /// scaled by it, so faint neurons give few records and very faint ones none.
+    detect: Vec<f32>,
     drift: Vec<f32>,
     /// Per-channel fractional amplitude change over the whole session. Non-zero for
     /// one or two cells per tetrode, as when the electrode moves relative to a cell;
@@ -299,6 +291,23 @@ fn tuning(seed: u32, cell: usize, tetrode: u32) -> Tuning {
     }
 }
 /// Poisson count by inversion; `u` is uniform on [0, 1).
+/// Where a template's variable tail starts, in template samples: two after the dip
+/// that follows the largest peak (on its strongest channel).
+fn template_knee(template: &[f32]) -> f32 {
+    let (mut at, mut top) = (0, 0f32);
+    for (i, &v) in template.iter().enumerate() {
+        if v.abs() > top.abs() {
+            (at, top) = (i, v);
+        }
+    }
+    let (channel, peak) = (at / PADDED, at % PADDED);
+    let wave = &template[channel * PADDED..][..PADDED];
+    let end = (peak + 16).min(PADDED);
+    let dip = (peak + 1..end)
+        .min_by(|&a, &b| (top.signum() * wave[a]).total_cmp(&(top.signum() * wave[b])))
+        .unwrap_or(peak);
+    (dip + 2) as f32
+}
 fn poisson(mean: f64, u: f64) -> u32 {
     let (mut k, mut p) = (0, (-mean).exp());
     let mut cdf = p;
@@ -314,6 +323,7 @@ impl Synthetic {
     fn new(seed: u32, cells: usize, total: usize, duration: usize, tetrode: u32) -> Self {
         Self::new_trial(seed, 0, cells, total, duration, tetrode)
     }
+    #[cfg(test)]
     pub(crate) fn new_trial(
         family: u32,
         trial: u32,
@@ -322,7 +332,27 @@ impl Synthetic {
         duration: usize,
         tetrode: u32,
     ) -> Self {
+        Self::new_trial_with(
+            family,
+            trial,
+            cells,
+            total,
+            duration,
+            tetrode,
+            Realism::default(),
+        )
+    }
+    pub(crate) fn new_trial_with(
+        family: u32,
+        trial: u32,
+        cells: usize,
+        total: usize,
+        duration: usize,
+        tetrode: u32,
+        realism: Realism,
+    ) -> Self {
         let seed = family.wrapping_add(trial.wrapping_mul(173));
+        let trial_seed = seed;
         let cells = cells.clamp(1, 100);
         let positions = TRAJECTORIES.with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -334,41 +364,53 @@ impl Synthetic {
             positions
         });
         let seed = hash(seed ^ tetrode.wrapping_mul(131));
-        let mut waves = vec![0; (cells + 1) * VARIANTS * TEMPLATE];
-        for cell in 0..=cells {
-            let polarity = if hash(seed ^ cell as u32) & 1 == 0 {
-                1.
-            } else {
-                -1.
-            };
-            // Later variants are attenuated, slightly wider and later, like spikes
-            // late in a complex-spike burst.
-            for variation in 0..VARIANTS {
-                let v = variation as f64;
-                for channel in 0..4 {
-                    let h = hash(
-                        seed ^ (cell as u32).wrapping_mul(701)
-                            ^ (channel as u32).wrapping_mul(31337),
-                    );
-                    let amplitude = if cell == 0 { 6. } else { 18. + (h % 85) as f64 };
-                    let peak = 13. + ((h >> 12) % 4) as f64 * 0.5 + v * 0.04;
-                    let width = (2.4 + ((h >> 16) % 8) as f64 * 0.12) * (1. + v * 0.02);
-                    for k in 0..PADDED {
-                        let t = k.clamp(1, 50) as f64 - 1.;
-                        let shape = (-((t - peak) / width).powi(2)).exp()
-                            - 0.35 * (-((t - peak - 8.) / 5.5).powi(2)).exp();
-                        waves[(cell * VARIANTS + variation) * TEMPLATE + channel * PADDED + k] =
-                            (polarity * amplitude * (1. - v * 0.025) * shape).round() as i8;
+        // Neurons that trigger records sit 20-60 µm from the tetrode; one in five is
+        // fast-spiking. Each is placed again until its typical spike reaches threshold,
+        // so `cells` counts neurons that give records; fainter ones are the background
+        // population. Index 0 is a placeholder for multi-unit records.
+        let neurons: Vec<Neuron> = (0..=cells)
+            .map(|cell| {
+                let base = hash(seed ^ (cell as u32).wrapping_mul(701) ^ 0x6e0);
+                let fast = cell > 0 && hash(base ^ 0xfa57) % 5 == 0;
+                let mut neuron = Neuron::new(base, realism::place(base, 20., 60.), fast);
+                for attempt in 1..64u32 {
+                    if cell == 0 || neuron.trigger_peak(realism.falloff) >= THRESHOLD {
+                        break;
                     }
+                    let s = hash(base ^ attempt.wrapping_mul(0x632b_e5ab));
+                    neuron = Neuron::new(s, realism::place(s, 20., 60.), fast);
                 }
+                neuron
+            })
+            .collect();
+        let mut waves = vec![0.; (cells + 1) * VARIANTS * TEMPLATE];
+        for (cell, neuron) in neurons.iter().enumerate().skip(1) {
+            // Variants 0-3 are typical spikes, 4-5 start in the dendrite, and 6-15 are
+            // attenuated, slightly wider and later, like spikes late in a burst.
+            for variant in 0..VARIANTS {
+                let v = Variant {
+                    late: if variant >= 6 { variant as f32 } else { 0. },
+                    dendritic: (4..6).contains(&variant),
+                };
+                let out = &mut waves[(cell * VARIANTS + variant) * TEMPLATE..][..TEMPLATE];
+                neuron.render(realism.falloff, v, -(FRAME as f32) - 1., PADDED, out);
             }
         }
         let drift = (0..=cells)
             .map(|cell| unit(hash(seed ^ 0xd1f7 ^ cell as u32)) * std::f32::consts::TAU)
             .collect();
         let mut trend = vec![[0f32; 4]; cells + 1];
+        // Drift is shown on clearly visible cells where there are any.
+        let strong: Vec<usize> = (1..=cells)
+            .filter(|&c| neurons[c].peaks(realism.falloff).iter().any(|&p| p > 40.))
+            .collect();
+        let candidates = if strong.is_empty() {
+            (1..=cells).collect()
+        } else {
+            strong
+        };
         for k in 0..1 + (hash(seed ^ 0xd21f) & 1) {
-            let cell = 1 + hash(seed ^ 0xd220 ^ k) as usize % cells;
+            let cell = candidates[hash(seed ^ 0xd220 ^ k) as usize % candidates.len()];
             for (channel, t) in trend[cell].iter_mut().enumerate() {
                 *t = (unit(hash(seed ^ 0xd230 ^ (k * 4 + channel as u32))) - 0.5) * 0.5;
             }
@@ -427,11 +469,44 @@ impl Synthetic {
                 .collect(),
             starts: vec![],
             waves,
+            background: Background::new(seed, realism.falloff),
+            episodes: Episodes::new(trial_seed, seed, duration, realism.artefacts),
+            gain: {
+                let strongest = neurons[1..]
+                    .iter()
+                    .flat_map(|n| n.peaks(realism.falloff))
+                    .fold(1f32, f32::max);
+                (100. + 20. * unit(hash(seed ^ 0x6a1))) / strongest
+            },
+            detect: vec![],
+            neurons,
+            realism,
             drift,
             trend,
         };
+        for (cell, neuron) in synthetic.neurons.iter().enumerate() {
+            // Fast-spiking interneurons fire fast and are not spatially tuned.
+            if neuron.fast && !matches!(synthetic.tunings[cell], Tuning::Grid(_)) {
+                let r = unit(hash(seed ^ 0xf5 ^ cell as u32));
+                synthetic.tunings[cell] = Tuning::Flat(8. + 17. * r);
+            }
+        }
+        // Artefacts follow the neurons as extra labels; their rates come from episodes.
+        for kind in 0..ARTEFACTS.len() {
+            synthetic.tunings.push(Tuning::Flat(kind as f32));
+            synthetic.modulation.push([0.; 4]);
+            synthetic.drift.push(0.);
+            synthetic.trend.push([0.; 4]);
+        }
+        synthetic.detect = (0..synthetic.labels())
+            .map(|l| synthetic.detection(l))
+            .collect();
         synthetic.spike_counts();
         synthetic
+    }
+    /// Labels: 0 for multi-unit records, 1..=cells for neurons, then one per artefact.
+    pub(crate) fn labels(&self) -> usize {
+        self.tunings.len()
     }
     /// Firing rates at a position tick, as a running sum over cells (for sampling
     /// which cell fired); returns the total rate.
@@ -443,12 +518,19 @@ impl Synthetic {
         let (sin, cos) = (theta((tick as f64 + 0.5) * DT) as f32).sin_cos();
         cumulative.clear();
         let mut sum = 0.;
-        for (t, [_, a, b, _]) in self.tunings.iter().zip(&self.modulation) {
-            sum += match t {
-                Tuning::Place(map) | Tuning::Grid(map) => map[bin],
-                Tuning::Direction(curve) => curve[degree],
-                Tuning::Flat(rate) => *rate,
-            } * (1. + a * cos + b * sin);
+        let seconds = ((tick as f64 + 0.5) * DT) as f32;
+        for (label, (t, [_, a, b, _])) in self.tunings.iter().zip(&self.modulation).enumerate() {
+            sum += if label > self.cells {
+                let kind = label - self.cells - 1;
+                self.episodes.rate(kind, seconds, self.realism.artefacts) * self.detect[label]
+            } else {
+                let rate = match t {
+                    Tuning::Place(map) | Tuning::Grid(map) => map[bin],
+                    Tuning::Direction(curve) => curve[degree],
+                    Tuning::Flat(rate) => *rate,
+                };
+                rate * (1. + a * cos + b * sin) * if label > 0 { self.detect[label] } else { 1. }
+            };
             cumulative.push(sum);
         }
         sum
@@ -458,12 +540,12 @@ impl Synthetic {
     fn spike_counts(&mut self) {
         let ticks = self.positions.len();
         let mut cumulative = Vec::with_capacity(self.cells + 1);
-        // Noise events (cell 0) are about 5% of all spikes.
+        // Multi-unit records (label 0) are about 10% of neuron-triggered records.
         self.tunings[0] = Tuning::Flat(0.);
         let mut expected: Vec<f64> = (0..ticks)
             .map(|t| self.rates(t, &mut cumulative) as f64)
             .collect();
-        let noise = expected.iter().sum::<f64>() / ticks.max(1) as f64 * 0.05 / 0.95;
+        let noise = expected.iter().sum::<f64>() / ticks.max(1) as f64 * 0.1 / 0.9;
         self.tunings[0] = Tuning::Flat(noise as f32);
         expected.iter_mut().for_each(|r| *r = (*r + noise) * DT);
         let scale = self.total as f64 / expected.iter().sum::<f64>();
@@ -494,7 +576,9 @@ impl Synthetic {
                     let mut h =
                         hash(self.seed ^ hash(tick as u32) ^ (j as u32).wrapping_mul(0x2545f491));
                     let u = unit(hash(h)) * sum;
-                    let cell = cumulative.partition_point(|&c| c <= u).min(self.cells);
+                    let cell = cumulative
+                        .partition_point(|&c| c <= u)
+                        .min(self.labels() - 1);
                     let [depth, .., phase] = self.modulation[cell];
                     let mut offset = unit(h);
                     for _ in 0..16 {
@@ -518,66 +602,211 @@ impl Synthetic {
             tick += 1;
         }
     }
-    fn records(&self, first: usize, output: &mut [u8]) {
+    /// The chance that an event of `label` crosses threshold cleanly, from trial
+    /// events; under 5% counts as never. Artefacts are tried during their episodes.
+    fn detection(&self, label: usize) -> f32 {
+        const TRIALS: u32 = 48;
+        let mut acc = [[0f32; WINDOW]; 4];
+        let mut hits = 0;
+        for k in 0..TRIALS {
+            let h = hash(self.seed ^ 0xde7 ^ (label as u32).wrapping_mul(0x51ed) ^ k << 20);
+            let seconds = if label > self.cells {
+                let list = &self.episodes.kinds[label - self.cells - 1];
+                if list.is_empty() {
+                    return 0.;
+                }
+                let e = &list[k as usize % list.len()];
+                e.start + (e.end - e.start) * unit(hash(h ^ 0x5ec))
+            } else {
+                -1. // Outside every episode.
+            };
+            hits += self
+                .event(label, h, seconds, unit(hash(h ^ 0x9a)), &mut acc)
+                .is_some() as u32;
+        }
+        let p = hits as f32 / TRIALS as f32;
+        if p < 0.05 {
+            0.
+        } else {
+            p
+        }
+    }
+    /// Generate one candidate event of `label` over the window, before the recording
+    /// gain, into `acc`. Returns the window sample of its first threshold crossing on
+    /// any channel, if that leaves `PRE` samples before it and the rest of the record
+    /// after it; otherwise the event would not be recorded as this record.
+    fn event(
+        &self,
+        label: usize,
+        h: u32,
+        seconds: f32,
+        phase: f32,
+        acc: &mut [[f32; WINDOW]; 4],
+    ) -> Option<usize> {
         let table = noise_table();
-        let window = |x: u32| &table[x as usize % (NOISE - 50)..][..50];
-        let mut overlay = [0f32; 50];
-        self.each_spike(first, output.len() / 216, |index, cell, ticks| {
-            let record = &mut output[(index - first) * 216..][..216];
-            let h = hash(self.seed.wrapping_add(index as u32).wrapping_add(0x12345));
-            let r = |k: u32| hash(h ^ k.wrapping_mul(0x9e3779b9));
-            // About one spike in six falls late in a burst.
+        let window = |x: u32| &table[x as usize % (NOISE - WINDOW)..][..WINDOW];
+        let r = |k: u32| hash(h ^ k.wrapping_mul(0x9e3779b9));
+        acc.iter_mut().for_each(|a| a.fill(0.));
+        // Add a 4 × 50 waveform (time base 0..50) starting at time `offset`.
+        let add = |acc: &mut [[f32; WINDOW]; 4], w: &[f32], offset: isize, scale: f32| {
+            // Window samples i with 0 <= i - FRAME - offset < 50.
+            let shift = FRAME as isize + offset;
+            let (lo, hi) = (
+                shift.max(0) as usize,
+                (shift + 50).clamp(0, WINDOW as isize) as usize,
+            );
+            for (channel, a) in acc.iter_mut().enumerate() {
+                let w = &w[channel * 50..][..50];
+                for i in lo..hi {
+                    a[i] += scale * w[(i as isize - shift) as usize];
+                }
+            }
+        };
+        let artefact = (label > self.cells).then(|| label - self.cells - 1);
+        if label == 0 {
+            // A distant neuron that crossed threshold only with the noise's help.
+            let w = &self.background.pool[(r(1) as usize % realism::POOL) * 200..][..200];
+            let top = w.iter().fold(0f32, |m, &v| m.max(v)).max(0.1);
+            let scale = (0.75 + 0.5 * unit(r(2))) * THRESHOLD / top;
+            add(acc, w, 0, scale);
+        } else if artefact.is_none() {
+            // About one spike in six falls late in a burst, and one in forty
+            // pyramidal-cell events starts in the dendrite.
             let variant = if r(1) % 6 == 0 {
                 6 + r(2) as usize % 10
+            } else if !self.neurons[label].fast && r(8) % 40 == 0 {
+                4 + r(2) as usize % 2
             } else {
                 r(2) as usize % 4
             };
-            let template = &self.waves[(cell * VARIANTS + variant) * TEMPLATE..][..TEMPLATE];
+            let template = &self.waves[(label * VARIANTS + variant) * TEMPLATE..][..TEMPLATE];
             // Slow per-cell drift over the session and small per-spike gain jitter.
-            let phase = index as f32 / self.total as f32;
-            let gain = (1. + 0.08 * (std::f32::consts::TAU * 1.5 * phase + self.drift[cell]).sin())
+            let gain = (1.
+                + 0.08 * (std::f32::consts::TAU * 1.5 * phase + self.drift[label]).sin())
                 * (1. + 0.05 * normal(r(3)));
-            // Sub-sample trigger jitter (±0.45 samples) puts most spread on the flanks.
+            // Sub-sample timing jitter (±0.45 samples).
             let jitter = (unit(r(4)) - 0.5) * 0.9;
-            let (start, frac) = ((jitter.floor() + 1.) as usize, jitter - jitter.floor());
-            // Log-normal noise level gives heavy tails; noise events are noisier.
-            let level = 5.5 * (0.35 * normal(r(5))).exp() * if cell == 0 { 2. } else { 1. };
-            let common: &[f32; 50] = window(r(6)).try_into().unwrap();
-            // Occasional overlapping spike from another unit at a random offset.
-            let overlap = (r(11) % if cell == 0 { 6 } else { 25 } == 0).then(|| {
-                let other = r(12) as usize % (self.cells + 1);
-                (
-                    &self.waves[other * VARIANTS * TEMPLATE..][..TEMPLATE],
-                    (r(13) % 60) as isize - 20,
-                    0.2 + 0.4 * unit(r(14)),
-                )
-            });
-            for channel in 0..4 {
-                let p = channel * 54;
-                record[p..p + 4].copy_from_slice(&ticks.to_be_bytes());
+            let start = jitter + 1.;
+            // The sharp spike and the dip just after it repeat closely, but what follows
+            // (repolarisation and after-hyperpolarisation) varies with firing history:
+            // past a knee two samples after the dip, each spike scales and stretches it.
+            let knee = template_knee(template);
+            let tail = (1. + 0.4 * normal(r(14))).max(0.2);
+            let stretch = (1. + 0.15 * normal(r(15))).clamp(0.7, 1.5);
+            for (channel, a) in acc.iter_mut().enumerate() {
                 let wave = &template[channel * PADDED..][..PADDED];
-                let gain = gain * (1. + self.trend[cell][channel] * (phase - 0.5));
-                overlay.fill(0.);
-                if let Some((other, offset, amp)) = overlap {
-                    for (t, o) in overlay.iter_mut().enumerate() {
-                        let u = t as isize - offset;
-                        if (0..50).contains(&u) {
-                            *o = amp * other[channel * PADDED + 1 + u as usize] as f32;
-                        }
+                let gain = gain * (1. + self.trend[label][channel] * (phase - 0.5));
+                for (i, v) in a.iter_mut().enumerate() {
+                    let mut x = start + i as f32;
+                    let mut scale = gain;
+                    if x > knee {
+                        let past = x - knee;
+                        x = knee + past / stretch;
+                        // Ease in over three samples so the knee leaves no step.
+                        scale *= 1. + (tail - 1.) * (past / 3.).min(1.);
+                    }
+                    let k = (x as usize).min(PADDED - 2);
+                    let f = (x - k as f32).min(1.);
+                    *v += scale * (wave[k] + (wave[k + 1] - wave[k]) * f);
+                }
+            }
+        }
+        // Weak spikes from the far population, and the fast-spiking partners.
+        let background = self.realism.background;
+        let far = poisson(
+            realism::BACKGROUND_PER_RECORD * background as f64,
+            unit(r(20)) as f64,
+        );
+        for j in 0..far {
+            let k = r(21 + j);
+            let w = &self.background.pool[(k as usize % realism::POOL) * 200..][..200];
+            // Distance and orientation vary each far spike's size (heavy-tailed).
+            let size = 0.7 * (0.5 * normal(hash(k ^ 0x5a))).exp();
+            add(acc, w, (hash(k) % 100) as isize - 45, size);
+        }
+        for p in 0..realism::PARTNERS {
+            if unit(r(40 + p as u32)) < realism::PARTNER_OVERLAP * background {
+                let w = &self.background.partners[p * 200..][..200];
+                add(acc, w, (r(42 + p as u32) % 70) as isize - 30, 1.);
+            }
+        }
+        // Occasional overlapping spike from another neuron that triggers records.
+        if label <= self.cells && r(11) % if label == 0 { 6 } else { 25 } == 0 {
+            let other = 1 + r(12) as usize % self.cells;
+            let w = &self.waves[other * VARIANTS * TEMPLATE..][..TEMPLATE];
+            let offset = (r(13) % 60) as isize - 20;
+            for (channel, a) in acc.iter_mut().enumerate() {
+                for (i, v) in a.iter_mut().enumerate() {
+                    let k = i as isize + 1 - offset;
+                    if (0..PADDED as isize).contains(&k) {
+                        *v += w[channel * PADDED + k as usize];
                     }
                 }
+            }
+        }
+        self.episodes
+            .contaminate(seconds, artefact, r(30), table, acc);
+        // Slow activity the 300 Hz high-pass lets through (high gamma, ripples): a wander
+        // across the record, mostly shared by the channels, and in about one record in
+        // twenty-five a ripple several times larger.
+        let ripple = if r(50) % 25 == 0 { 3. } else { 1. };
+        let slow = NOISE_RMS * 0.7 * ripple * (-2. * unit(r(51)).max(1e-6).ln()).sqrt();
+        let hz = 150. + 250. * unit(r(52));
+        let at = std::f32::consts::TAU * unit(r(53));
+        for (channel, a) in acc.iter_mut().enumerate() {
+            let own = 0.8 + 0.4 * unit(r(54 + channel as u32));
+            let lag = 0.3 * (unit(r(58 + channel as u32)) - 0.5);
+            for (i, v) in a.iter_mut().enumerate() {
+                let t = i as f32 / 48000.;
+                *v += slow * own * (std::f32::consts::TAU * hz * t + at + lag).sin();
+            }
+        }
+        // Log-normal noise level gives heavy tails; multi-unit records are noisier.
+        let level = NOISE_RMS * (0.35 * normal(r(5))).exp() * if label == 0 { 1.5 } else { 1. };
+        let common = window(r(6));
+        for (channel, a) in acc.iter_mut().enumerate() {
+            let own = window(r(7 + channel as u32));
+            for (i, v) in a.iter_mut().enumerate() {
+                *v += level * (0.45 * common[i] + 0.9 * own[i]);
+            }
+        }
+        // The first sample at or over threshold on any channel triggers the record.
+        let first = (0..WINDOW).find(|&i| acc.iter().any(|a| a[i] >= THRESHOLD))?;
+        (PRE..=WINDOW - (LEN - PRE))
+            .contains(&first)
+            .then_some(first)
+    }
+    fn records(&self, first: usize, output: &mut [u8]) {
+        let mut acc = [[0f32; WINDOW]; 4];
+        self.each_spike(first, output.len() / 216, |index, label, ticks| {
+            let record = &mut output[(index - first) * 216..][..216];
+            let seconds = ticks as f32 / 96000.;
+            let phase = index as f32 / self.total as f32;
+            // Redraw the event's random parts until it crosses threshold cleanly. Rates
+            // are already scaled by the chance of that, so this keeps the right count.
+            let base = hash(self.seed.wrapping_add(index as u32).wrapping_add(0x12345));
+            let mut found = None;
+            for attempt in 0..1000u32 {
+                let h = if attempt == 0 {
+                    base
+                } else {
+                    hash(base ^ attempt.wrapping_mul(0x2c1b_3c6d))
+                };
+                if let Some(at) = self.event(label, h, seconds, phase, &mut acc) {
+                    found = Some(at);
+                    break;
+                }
+            }
+            // Detection under 5% gives no events, so this is never reached in practice.
+            let at = found.unwrap_or(PRE);
+            for (channel, a) in acc.iter().enumerate() {
+                let p = channel * 54;
+                record[p..p + 4].copy_from_slice(&ticks.to_be_bytes());
                 let out: &mut [u8; 50] = (&mut record[p + 4..p + 54]).try_into().unwrap();
-                let own: &[f32; 50] = window(r(7 + channel as u32)).try_into().unwrap();
-                let lo: &[i8; 50] = wave[start..start + 50].try_into().unwrap();
-                let hi: &[i8; 50] = wave[start + 1..start + 51].try_into().unwrap();
-                for t in 0..50 {
-                    let (l, u) = (lo[t] as f32, hi[t] as f32);
-                    let v = gain * (l + (u - l) * frac)
-                        + level * (0.45 * common[t] + 0.9 * own[t])
-                        + overlay[t];
+                for (o, v) in out.iter_mut().zip(&a[at - PRE..at - PRE + LEN]) {
                     // `round_ties_even` is one Wasm instruction (`round` is a libm call); the
                     // saturating float-to-int cast also clips like the ADC.
-                    out[t] = v.round_ties_even() as i8 as u8;
+                    *o = (self.gain * v).round_ties_even() as i8 as u8;
                 }
             }
         });
@@ -587,6 +816,59 @@ impl Synthetic {
 /// range can be produced independently.
 impl Synthetic {
     /// The simulated spike count (Poisson, so close to but not exactly the requested total).
+    /// The truth file's description of every label, with its record count.
+    pub(crate) fn truth_json(&self) -> String {
+        let mut counts = vec![0usize; self.labels()];
+        self.each_spike(0, self.total, |_, label, _| counts[label] += 1);
+        let list = |v: &[f32]| {
+            v.iter()
+                .map(|x| format!("{x:.1}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut labels = vec![format!(
+            "    {{\"label\": 0, \"kind\": \"multi-unit\", \"records\": {}}}",
+            counts[0]
+        )];
+        for (label, n) in self.neurons.iter().enumerate().skip(1) {
+            let peaks = n.peaks(self.realism.falloff).map(|p| p * self.gain);
+            let distance = n.soma.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let snr = peaks.iter().fold(0f32, |m, &v| m.max(v)) / (NOISE_RMS * self.gain);
+            labels.push(format!(
+                "    {{\"label\": {label}, \"kind\": \"{}\", \"records\": {}, \"detected\": {:.2}, \"distance_um\": {distance:.1}, \"position_um\": [{}], \"peaks\": [{}], \"snr\": {snr:.2}}}",
+                if n.fast { "fast-spiking" } else { "pyramidal" },
+                counts[label],
+                self.detect[label],
+                list(&n.soma),
+                list(&peaks),
+            ));
+        }
+        for (kind, name) in ARTEFACTS.iter().enumerate() {
+            let episodes = &self.episodes.kinds[kind];
+            let seconds: f32 = episodes.iter().map(|e| e.end - e.start).sum();
+            let channel = if kind == realism::CONNECTION {
+                format!(", \"channel\": {}", self.episodes.bad_channel + 1)
+            } else {
+                String::new()
+            };
+            labels.push(format!(
+                "    {{\"label\": {}, \"kind\": \"{name}\", \"records\": {}, \"episodes\": {}, \"seconds\": {seconds:.1}{channel}}}",
+                self.cells + 1 + kind,
+                counts[self.cells + 1 + kind],
+                episodes.len(),
+            ));
+        }
+        format!(
+            "{{\n  \"gain\": {:.3}, \"noise_rms\": {:.2}, \"threshold\": {:.1}, \"falloff\": {}, \"background\": {}, \"artefacts\": {},\n  \"labels\": [\n{}\n  ]\n}}\n",
+            self.gain,
+            NOISE_RMS * self.gain,
+            THRESHOLD * self.gain,
+            self.realism.falloff,
+            self.realism.background,
+            self.realism.artefacts,
+            labels.join(",\n")
+        )
+    }
     pub(crate) fn spikes(&self) -> usize {
         self.total
     }
@@ -598,13 +880,17 @@ impl Synthetic {
         assert!(first + output.len() / 216 <= self.total);
         self.records(first, output);
     }
-    /// 4-byte cut labels for spikes `first..`. With `keep` > 0 only cells 1..=keep are
-    /// sorted and all other spikes stay in noise group 0, like a partially cut tetrode.
-    pub(crate) fn cut(&self, first: usize, output: &mut [u8], keep: usize) {
+    /// 4-byte cut labels for spikes `first..`.
+    pub(crate) fn cut(&self, first: usize, output: &mut [u8], sorted: Sorted) {
         let n = output.len() / 4;
         assert!(first + n <= self.total);
         self.each_spike(first, n, |index, cell, _| {
-            let cell = if keep == 0 || cell <= keep { cell } else { 0 };
+            let cell = match sorted {
+                Sorted::Truth => cell,
+                Sorted::All if cell <= self.cells => cell,
+                Sorted::First(keep) if cell <= keep => cell,
+                _ => 0,
+            };
             output[(index - first) * 4..][..4].copy_from_slice(&[
                 b'0' + (cell / 100) as u8,
                 b'0' + (cell / 10 % 10) as u8,
@@ -745,6 +1031,7 @@ pub struct Params {
     /// Requested spikes per recording in trial-major order, cycled: one value for
     /// all, `tetrodes` values for per-tetrode counts, or one per recording.
     pub spikes: Vec<usize>,
+    pub realism: Realism,
 }
 impl Params {
     fn check(&self) -> Result<(), String> {
@@ -767,15 +1054,36 @@ impl Params {
         if self.spikes.is_empty() || self.spikes.iter().any(|s| !(1..=20_000_000).contains(s)) {
             return bad("spikes (1-20000000)");
         }
+        let r = self.realism;
+        if !(0.5..=4.).contains(&r.falloff) {
+            return bad("falloff (0.5-4)");
+        }
+        if !(0. ..=10.).contains(&r.background) {
+            return bad("background (0-10)");
+        }
+        if !(0. ..=20.).contains(&r.artefacts) {
+            return bad("artefacts (0-20)");
+        }
         Ok(())
     }
+}
+
+/// Which labels a cut file gives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Sorted {
+    /// Every neuron, with artefacts left in noise group 0, as a person would cut it.
+    All,
+    /// Only neurons 1..=n; everything else stays in group 0, like a partial cut.
+    First(usize),
+    /// The source of every record, artefacts included (see `Dataset::truth`).
+    Truth,
 }
 
 enum Body {
     Text,
     Tetrode(Rc<Synthetic>),
     Position(Rc<Synthetic>),
-    Cut(Rc<Synthetic>, usize),
+    Cut(Rc<Synthetic>, Sorted),
     Egf(Rc<Synthetic>, u32),
 }
 
@@ -852,7 +1160,7 @@ impl SyntheticFile {
             Body::Text => unreachable!(),
             Body::Tetrode(s) => s.tetrode(first, &mut buf),
             Body::Position(s) => s.position(first, &mut buf),
-            Body::Cut(s, keep) => s.cut(first, &mut buf, *keep),
+            Body::Cut(s, sorted) => s.cut(first, &mut buf, *sorted),
             Body::Egf(s, channel) => s.egf(first, &mut buf, *channel),
         }
         out.copy_from_slice(&buf[offset - first * size..][..out.len()]);
@@ -861,12 +1169,14 @@ impl SyntheticFile {
 
 pub struct Dataset {
     pub files: Vec<SyntheticFile>,
+    /// Each recording's name (`{name}-a_1`) and generator, for `truth`.
+    sources: Vec<(String, Rc<Synthetic>)>,
 }
 impl Dataset {
     pub fn new(p: &Params) -> Result<Self, String> {
         p.check()?;
         let (seed, duration) = (p.seed, p.duration);
-        let mut files = vec![];
+        let (mut files, mut sources) = (vec![], vec![]);
         for trial in 0..p.trials {
             let name = format!("{}-{}", p.name, (b'a' + trial as u8) as char);
             files.push(SyntheticFile {
@@ -888,13 +1198,14 @@ impl Dataset {
             for tet in 1..=p.tetrodes {
                 let cells = p.cells[(tet - 1) % p.cells.len()];
                 let requested = p.spikes[(trial * p.tetrodes + tet - 1) % p.spikes.len()];
-                let s = Rc::new(Synthetic::new_trial(
+                let s = Rc::new(Synthetic::new_trial_with(
                     seed,
                     trial as u32,
                     cells,
                     requested,
                     duration,
                     tet as u32,
+                    p.realism,
                 ));
                 // Poisson spiking: the count is near the requested size, not exact.
                 let spikes = s.spikes();
@@ -922,23 +1233,56 @@ impl Dataset {
                         });
                     }
                 }
+                sources.push((format!("{name}_{tet}"), s.clone()));
                 // Like data you come to yourself: the last tetrode is uncut and the
                 // one before has only two cells sorted, the rest left in noise group 0.
                 if tet != p.tetrodes {
-                    let keep = if tet + 1 == p.tetrodes { 2 } else { 0 };
+                    let sorted = if tet + 1 == p.tetrodes {
+                        Sorted::First(2)
+                    } else {
+                        Sorted::All
+                    };
+                    let groups = match sorted {
+                        Sorted::First(keep) => keep.min(s.cells),
+                        _ => s.cells,
+                    } + 1;
                     files.push(SyntheticFile {
                         name: format!("{name}_{tet}.cut"),
                         header: format!(
-                            "n_clusters: {}\nn_channels: 4\nExact_cut_for: {name} spikes: {spikes}\n",
-                            if keep > 0 { keep } else { cells } + 1
+                            "n_clusters: {groups}\nn_channels: 4\nExact_cut_for: {name} spikes: {spikes}\n"
                         )
                         .into(),
-                        body: Body::Cut(s, keep),
+                        body: Body::Cut(s, sorted),
                     });
                 }
             }
         }
-        Ok(Self { files })
+        Ok(Self { files, sources })
+    }
+    /// Ground truth for every recording: a `.cut` file labelling each record with its
+    /// source (neurons, then artefacts), and a `.truth.json` describing the labels.
+    /// Counting records reads every spike once, so this is for the CLI, not the browser.
+    pub fn truth(&self) -> Vec<SyntheticFile> {
+        let mut files = vec![];
+        for (name, s) in &self.sources {
+            let spikes = s.spikes();
+            let trial = name.split('_').next().unwrap_or(name);
+            files.push(SyntheticFile {
+                name: format!("{name}.cut"),
+                header: format!(
+                    "n_clusters: {}\nn_channels: 4\nExact_cut_for: {trial} spikes: {spikes}\n",
+                    s.labels()
+                )
+                .into(),
+                body: Body::Cut(s.clone(), Sorted::Truth),
+            });
+            files.push(SyntheticFile {
+                name: format!("{name}.truth.json"),
+                header: s.truth_json().into(),
+                body: Body::Text,
+            });
+        }
+        files
     }
 }
 
@@ -979,6 +1323,7 @@ pub unsafe extern "C" fn synthetic_dataset_new(
         duration,
         cells: list(cells, cells_len),
         spikes: list(spikes, spikes_len),
+        realism: Realism::default(),
     };
     Dataset::new(&params).map_or(std::ptr::null_mut(), |d| Box::into_raw(Box::new(d)))
 }
@@ -1060,8 +1405,7 @@ mod tests {
                     assert!((2..=5).contains(&n));
                     for trial in 0..3 {
                         let s = Synthetic::new_trial(family, trial, 12, 500, 10, tetrode);
-                        let actual: Vec<_> = s
-                            .tunings
+                        let actual: Vec<_> = s.tunings[..=s.cells]
                             .iter()
                             .map(|t| matches!(t, Tuning::Grid(_)))
                             .collect();
@@ -1159,32 +1503,43 @@ mod tests {
         assert!(e.times.windows(2).all(|w| w[0] <= w[1]));
         assert!(e.amplitudes.iter().any(|&a| a > 50));
         for keep in [0, 2] {
+            let sorted = if keep == 0 {
+                Sorted::All
+            } else {
+                Sorted::First(keep)
+            };
             let mut cut = vec![0; n * 4];
-            s.cut(0, &mut cut, keep);
+            s.cut(0, &mut cut, sorted);
             let labels: Vec<usize> = std::str::from_utf8(&cut)
                 .unwrap()
                 .split_whitespace()
                 .map(|v| v.parse().unwrap())
                 .collect();
             for (label, (cell, _)) in labels.iter().zip(spikes(&s)) {
-                let want = if keep == 0 || cell <= keep { cell } else { 0 };
+                let neuron = cell <= s.cells;
+                let want = if neuron && (keep == 0 || cell <= keep) {
+                    cell
+                } else {
+                    0
+                };
                 assert_eq!(*label, want);
             }
         }
     }
     #[test]
     fn cells_are_place_direction_or_untuned_with_varied_theta_modulation() {
-        let s = Synthetic::new(9, 48, 50000, 1200, 1);
-        let kinds = |f: fn(&Tuning) -> bool| s.tunings[1..].iter().filter(|t| f(t)).count();
+        let s = Synthetic::new(9, 48, 200000, 1200, 1);
+        let kinds = |f: fn(&Tuning) -> bool| s.tunings[1..=48].iter().filter(|t| f(t)).count();
         assert!(kinds(|t| matches!(t, Tuning::Place(_))) > 10);
         assert!(kinds(|t| matches!(t, Tuning::Direction(_))) > 4);
         assert!(kinds(|t| matches!(t, Tuning::Flat(_))) > 4);
         let all = spikes(&s);
         let noise = all.iter().filter(|(c, _)| *c == 0).count() as f64 / all.len() as f64;
-        assert!((0.03..0.08).contains(&noise), "noise fraction {noise}");
-        // The most theta-modulated cell has more spike pairs one theta cycle apart
-        // (~137 ms) than half a cycle apart (~68 ms).
+        assert!((0.06..0.14).contains(&noise), "multi-unit fraction {noise}");
+        // The most theta-modulated cell with enough spikes to measure has more spike
+        // pairs one theta cycle apart (~137 ms) than half a cycle apart (~68 ms).
         let cell = (1..=48)
+            .filter(|&c| all.iter().filter(|(l, _)| *l == c).count() >= 1500)
             .max_by(|&a, &b| s.modulation[a][0].total_cmp(&s.modulation[b][0]))
             .unwrap();
         let times: Vec<u32> = all
@@ -1260,20 +1615,24 @@ mod tests {
         let mut raw = vec![0u8; s.total * 216];
         s.records(0, &mut raw);
         let cells = spikes(&s);
-        // Mean peak-to-peak amplitude on the strongly drifting channel, first vs last
-        // tenth of the session.
+        // Peak-to-peak amplitude of the mean waveform (which averages the noise away) on
+        // the strongly drifting channel, first vs last tenth of the session.
         let amplitude = |range: std::ops::Range<usize>| {
-            let values: Vec<f32> = range
-                .filter(|&i| cells[i].0 == cell)
-                .map(|i| {
-                    let w = &raw[i * 216 + channel * 54 + 4..][..50];
-                    let (lo, hi) = w.iter().fold((127i8, -128i8), |(lo, hi), &b| {
-                        (lo.min(b as i8), hi.max(b as i8))
-                    });
-                    (hi as f32 - lo as f32).max(0.)
-                })
-                .collect();
-            values.iter().sum::<f32>() / values.len().max(1) as f32
+            let mut mean = [0f32; 50];
+            let mut n = 0;
+            for i in range.filter(|&i| cells[i].0 == cell) {
+                for (m, &b) in mean
+                    .iter_mut()
+                    .zip(&raw[i * 216 + channel * 54 + 4..][..50])
+                {
+                    *m += b as i8 as f32;
+                }
+                n += 1;
+            }
+            let (lo, hi) = mean
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            (hi - lo) / n.max(1) as f32
         };
         let (early, late) = (
             amplitude(0..s.total / 10),
@@ -1435,6 +1794,7 @@ mod tests {
             duration: 60,
             cells: vec![12],
             spikes: vec![2000],
+            realism: Realism::default(),
         })
         .unwrap();
         // Only the first trial of the two has a log.
@@ -1489,6 +1849,7 @@ mod tests {
                 duration: 60,
                 cells: vec![2],
                 spikes: vec![100],
+                realism: Realism::default(),
             })
             .unwrap();
             d.files

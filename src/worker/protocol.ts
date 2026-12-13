@@ -52,6 +52,17 @@ export type EditRequest = Session & {
     /** Renumber cells 1 and up by spike count, most first; cell 0 stays. */
     | { action: "sort" }
   );
+/** A live auto-cut of one group, shown as it grows and recorded as one edit: "start"
+ * prepares it (reading the file), each "step" splits for a moment and previews the cut
+ * so far, "finish" records it (noise stays in the group, clusters go just after it,
+ * largest first; see `AutocutBuilder::apply`) and "cancel" drops it. */
+export type AutocutRequest = Session &
+  (
+    | { phase: "start"; group: number }
+    | { phase: "step" }
+    | { phase: "finish"; newCut?: NewCut }
+    | { phase: "cancel" }
+  );
 export type SplitRequest = Session &
   (
     | {
@@ -149,6 +160,7 @@ export interface Requests {
   view: [Session, ViewData];
   edit: [EditRequest, ViewData];
   split: [SplitRequest, ViewData];
+  autocut: [AutocutRequest, ViewData];
   undo: [Session, ViewData];
   redo: [Session, ViewData];
   export: [Session & { format: "cut" | "clu"; trial: string }, Blob];

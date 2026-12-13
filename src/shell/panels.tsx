@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { usePreference } from "../preferences";
 import { decodeSettings, encodeSettings } from "../app/settings-clipboard";
-import type { HeaderEdits, HistoryEntry, Settings } from "../types";
+import { type HeaderEdits, type HistoryEntry, type Settings } from "../types";
 import {
   clearHeader,
   editHeader,
@@ -534,6 +534,10 @@ export function HelpPanel() {
       <Shortcut keys="S" text="Swap cell under pointer (Esc cancels)" />
       <Shortcut keys="Space / Tab" text="Switch between the swap's two group boxes" />
       <Shortcut keys="N" text="Sort groups by spike count, most first" />
+      <Shortcut
+        keys="X"
+        text="Auto-cut the group under the pointer (elsewhere: as the toolbar button)"
+      />
       <Shortcut keys="⌘ / Ctrl Z" text="Undo" />
       <Shortcut keys="⌘ / Ctrl ⇧ Z / Ctrl Y" text="Redo" />
       <Shortcut keys="⌘ / Ctrl S" text="Export .cut" />
