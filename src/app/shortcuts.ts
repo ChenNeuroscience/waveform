@@ -34,6 +34,13 @@ export interface ShortcutContext {
   toggleToolbar: () => void;
   exportCut: () => void;
   cancelSwap: () => void;
+  /** Quick merge is on: tiles clicked merge into its target; Escape ends it. */
+  quickMerging: boolean;
+  endQuickMerge: () => void;
+  /** Turn quick merge on (holding M, or M over no tile). */
+  startQuickMerge: () => void;
+  /** Merge a group into quick merge's target (M over its tile). */
+  quickMergeGroup: (group: number) => void;
   startSwap: (cell: number) => void;
   /** Move a pending swap's focus to its other group box. */
   switchSwapBox: () => void;
@@ -119,7 +126,8 @@ const plotKeys: Record<string, PlotMode> = {
   t: "ac",
   b: "phase",
 };
-/** How long Cmd/Ctrl C is held (through key repeats) to open copy mode. */
+/** How long Cmd/Ctrl C is held (through key repeats) to open copy mode, or M to open
+ * quick merge. */
 const COPY_HOLD_MS = 500;
 
 export function useShortcuts(context: ShortcutContext) {
@@ -128,8 +136,23 @@ export function useShortcuts(context: ShortcutContext) {
   useEffect(() => {
     // When the current Cmd/Ctrl C press started.
     let copyPressed = 0;
+    // The current M press: the tile under the pointer when it began, the timer that
+    // opens quick merge if it is held, and whether it has; null when none.
+    let mPress: { tile: number | null; timer: number; held: boolean } | null = null;
+    const endPress = () => {
+      if (mPress) {
+        clearTimeout(mPress.timer);
+      }
+      mPress = null;
+    };
     const key = (e: KeyboardEvent) => {
       const c = latest.current;
+      // M acts on release (see `release`); held, it opens quick merge, whose box takes
+      // the focus, so its repeats must not type there.
+      if (mPress && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        return;
+      }
       // Typing goes to the field; a tick box or radio button keeps the shortcuts.
       if (
         (e.target as HTMLElement).matches(
@@ -256,6 +279,24 @@ export function useShortcuts(context: ShortcutContext) {
         return;
       }
       const hovered = c.hoveredTile.current;
+      if (e.key.toLowerCase() === "m" && c.ready && !e.repeat) {
+        e.preventDefault();
+        const press = {
+          tile: hovered,
+          held: false,
+          timer: window.setTimeout(() => {
+            press.held = true;
+            latest.current.startQuickMerge();
+          }, COPY_HOLD_MS),
+        };
+        mPress = press;
+        return;
+      }
+      // Escape closes an open panel first.
+      if (e.key === "Escape" && c.quickMerging && !c.pane) {
+        c.endQuickMerge();
+        return;
+      }
       if (e.key === "s" && c.ready && !e.repeat && hovered !== null) {
         e.preventDefault();
         c.startSwap(hovered);
@@ -341,9 +382,32 @@ export function useShortcuts(context: ShortcutContext) {
         navigateByArrow(c, e.key, e.shiftKey);
       }
     };
+    // A quick M press merges the group under the pointer into quick merge's target;
+    // away from the tiles, it turns quick merge on.
+    const release = (e: KeyboardEvent) => {
+      if (e.key.toLowerCase() !== "m" || !mPress) {
+        return;
+      }
+      const { held, tile } = mPress;
+      endPress();
+      if (held) {
+        return;
+      }
+      if (tile !== null) {
+        latest.current.quickMergeGroup(tile);
+      } else {
+        latest.current.startQuickMerge();
+      }
+    };
+    // A release the page never sees (the window lost focus) ends the press unused.
+    const blur = endPress;
     addEventListener("keydown", key);
+    addEventListener("keyup", release);
+    addEventListener("blur", blur);
     return () => {
       removeEventListener("keydown", key);
+      removeEventListener("keyup", release);
+      removeEventListener("blur", blur);
     };
   }, []);
 }

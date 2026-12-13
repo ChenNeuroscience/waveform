@@ -128,6 +128,7 @@ export function TileWall({
   swap,
   picking = false,
   cutting = null,
+  mergeTarget = null,
   headerEdits,
   egfNum,
   timeLabels,
@@ -158,6 +159,8 @@ export function TileWall({
   swap: SwapState | null;
   /** An auto-cut waits on a group: a click picks the tile. */
   picking?: boolean;
+  /** Quick merge's target, marked while it waits for clicks (see `picking`). */
+  mergeTarget?: number | null;
   /** A live auto-cut's groups (the group it cuts and those its clusters take so far),
    * marked while other tiles fade, as for a split. */
   cutting?: number[] | null;
@@ -647,7 +650,10 @@ export function TileWall({
             const a = analysisFor(cell);
             // The split pair, auto-cut groups or copy selection is marked; other tiles fade.
             const marked =
-              isSplitTile(cell) || !!cutting?.includes(cell) || !!copying?.includes(cell);
+              isSplitTile(cell) ||
+              !!cutting?.includes(cell) ||
+              cell === mergeTarget ||
+              !!copying?.includes(cell);
             const marker = splitMarker(cell);
             const dragOrigin = gestures.dragging === cell || gestures.settling?.source === cell;
             return (

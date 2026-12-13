@@ -532,6 +532,11 @@ export function HelpPanel() {
         text="Brush / lasso the inverse: cut the spikes outside the stroke"
       />
       <Shortcut keys="S" text="Swap cell under pointer (Esc cancels)" />
+      <Shortcut
+        keys="M"
+        text="Merge the group under the pointer into group 0 (or quick merge's target)"
+      />
+      <Shortcut keys="Hold M" text="Quick merge: click groups to merge them in (Esc ends)" />
       <Shortcut keys="Space / Tab" text="Switch between the swap's two group boxes" />
       <Shortcut keys="N" text="Sort groups by spike count, most first" />
       <Shortcut
