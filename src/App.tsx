@@ -9,6 +9,7 @@ import { Notice } from "./shell/Notice";
 import { FileInputs } from "./shell/FileInputs";
 import { Divider, usePaneLayout } from "./shell/panes";
 import { pickSwapGroup, SwapPrompt } from "./tiles/SwapPrompt";
+import { AutocutPrompt } from "./tiles/AutocutPrompt";
 import { TilePrompt } from "./tiles/TilePrompt";
 import type { DragComparison } from "./tiles/tile-gestures";
 import { FloatingWindow } from "./shell/FloatingWindow";
@@ -22,8 +23,9 @@ import { PanelTopOpen } from "lucide-react";
 import { CutDownloads, cutDownloadKey, writeCutDrag } from "./app/cut-downloads";
 import { clearPreferences, usePreference, restoreSettings } from "./preferences";
 import { useRecordingHistory, type RecordingSelection } from "./app/navigation";
-import { request } from "./worker/client";
+import { cancelAutocut, request } from "./worker/client";
 import {
+  AUTOCUT_MIN_SPIKES,
   fileId,
   type Header,
   type HeaderEdits,
@@ -33,6 +35,7 @@ import {
   type Tetrode,
   type CutFile,
   type ViewData,
+  type ViewMessage,
   type PlotMode,
   type SplitPoint,
   type SwapState,
@@ -40,6 +43,7 @@ import {
   type FeatureMode,
   type FeatureProjection,
 } from "./types";
+import { AutocutDialog } from "./shell/AutocutDialog";
 import { Superseded, type EditRequest } from "./worker/protocol";
 import { TOOL_PANELS, type PanelContext, type PanelName } from "./shell/panels";
 import { headersChanged } from "./shell/header-edits";
@@ -583,7 +587,11 @@ export default function App() {
   }, [cut?.id, cut?.revision, busy, splitPoint]);
   // Edits and undo/redo of the active cut; the first edit of an original also
   // names the new local cut.
-  const operation = async (type: "edit" | "undo" | "redo", payload: Partial<EditRequest> = {}) => {
+  const operation = async (
+    type: "edit" | "undo" | "redo",
+    payload: Partial<EditRequest> = {},
+    onLog?: (log: string[]) => void,
+  ) => {
     if (!ready) {
       return;
     }
@@ -602,18 +610,24 @@ export default function App() {
           ...(type === "edit" && !cut?.local ? { newCut: newCut() } : {}),
           ...payload,
         } as EditRequest,
-        (p, m) => {
+        (p, m, log) => {
           if (generation === loadGen.current) {
             setProgress(p);
             setMessage(m);
+            if (log) {
+              onLog?.(log);
+            }
           }
         },
       );
       if (generation === loadGen.current) {
         adopt(d);
-        return d as ViewData;
+        return d as ViewData & Pick<ViewMessage, "autocut">;
       }
     } catch (e) {
+      if (e instanceof Superseded) {
+        return;
+      }
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       if (generation === loadGen.current) {
@@ -772,6 +786,69 @@ export default function App() {
       });
     }
   };
+  // Cut one group automatically (core/src/autocut.rs): its noise stays put and its
+  // clusters take the lowest unused groups, largest first. With one group holding every
+  // spike the toolbar button cuts it; otherwise a group is picked (as for a swap) or
+  // cut from under the pointer with X.
+  const filled = data ? [...data.counts.keys()].filter((n) => data.counts[n] > 0) : [];
+  // The group typed or picked for a pending auto-cut; null when none is pending.
+  const [autocutPick, setAutocutPick] = useState<string | null>(null);
+  // The running auto-cut's finished stages, shown in its dialog; null when none runs.
+  const [autocutLog, setAutocutLog] = useState<string[] | null>(null);
+  const autocut = async (group: number) => {
+    setAutocutPick(null);
+    if (!ready || !data || autocutLog) {
+      return;
+    }
+    if ((data.counts[group] ?? 0) < AUTOCUT_MIN_SPIKES) {
+      setNotice(
+        `Group ${group} has ${data.counts[group] ?? 0} spikes; auto-cut needs at least ${AUTOCUT_MIN_SPIKES}.`,
+      );
+      return;
+    }
+    setSwap(null);
+    setAutocutLog([]);
+    const result = await operation(
+      "edit",
+      {
+        action: "autocut",
+        group,
+        description: `Auto-cut group ${group}`,
+        options: {
+          samples: settings.autocutSamples,
+          start: settings.autocutStart,
+          mergeDip: settings.autocutMerge,
+          splitDip: settings.autocutSplit,
+          ppca: 2,
+        },
+      },
+      setAutocutLog,
+    ).finally(() => setAutocutLog(null));
+    const made = result?.autocut;
+    if (result && made) {
+      // Groups above the cut one moved up to make room; select its largest cluster.
+      const remap = (n: number) => (n > group ? n + made.shift : n);
+      setCell(remap);
+      setDest(remap);
+      setSources(made.groups.length ? [made.groups[0]] : [group]);
+      showTimedNotice(made.summary);
+      setTileFeedback({
+        id: crypto.randomUUID(),
+        session: result.session,
+        revision: result.revision,
+        cells: made.groups,
+      });
+    }
+  };
+  const startAutocut = () => {
+    setGrabMode(false);
+    setSwap(null);
+    if (filled.length === 1) {
+      autocut(filled[0]);
+    } else {
+      setAutocutPick("");
+    }
+  };
   // A brush or lasso stroke; `invert` (a right-button stroke) moves the spikes outside it.
   const polygon = (
     points: number[],
@@ -850,6 +927,10 @@ export default function App() {
     toggleToolbar: () => setToolbar(!toolbar),
     exportCut: () => exportCut(),
     cancelSwap: () => setSwap(null),
+    autocutPending: autocutPick !== null,
+    cancelAutocut: () => setAutocutPick(null),
+    autocutGroup: (n) => autocut(n),
+    startAutocut: () => filled.length > 0 && startAutocut(),
     startSwap: (n) => {
       setGrabMode(false);
       setCell(n);
@@ -1033,7 +1114,7 @@ export default function App() {
     onMerge: mergeCells,
     onWaveSplit: previewSplit,
     onPopOut: popOut,
-    onSwapGroup: pickSwapTile,
+    onPickGroup: (cell) => (autocutPick !== null ? autocut(cell) : pickSwapTile(cell)),
     onCopyToggle: copyMode.toggle,
   };
   return (
@@ -1068,8 +1149,11 @@ export default function App() {
               onResetSettings={resetSettings}
               onOperation={operation}
               onSort={sortGroups}
+              onAutocut={startAutocut}
+              canAutocut={filled.length > 0}
               onSwap={() => {
                 setGrabMode(false);
+                setAutocutPick(null);
                 setSwap({ groups: ["", ""], active: 0 });
               }}
               onPanel={setPane}
@@ -1168,6 +1252,15 @@ export default function App() {
             </div>
             <Divider part="columns" onDrag={panes.dragDivider} />
             <section className="right-workspace">
+              {autocutPick !== null && data && (
+                <AutocutPrompt
+                  value={autocutPick}
+                  counts={data.counts}
+                  onChange={setAutocutPick}
+                  onCut={autocut}
+                  onCancel={() => setAutocutPick(null)}
+                />
+              )}
               {swap && data && (
                 <SwapPrompt
                   state={swap}
@@ -1219,6 +1312,7 @@ export default function App() {
                   copying={copyMode.cells}
                   copyingPath={copyMode.kind === "path"}
                   {...{ data, settings, trial, shown, splitPoint, swap, grabMode, headerEdits }}
+                  picking={autocutPick !== null}
                   egfNum={egfNum}
                   // While the timeline is on, a rate map for each row ticked in its pane.
                   timeLabels={
@@ -1246,6 +1340,14 @@ export default function App() {
           onOpenFiles={openFiles}
           onOpenFolder={openFolder}
           onDemo={startDemo}
+        />
+      )}
+      {autocutLog && (
+        <AutocutDialog
+          progress={progress}
+          message={message}
+          log={autocutLog}
+          onCancel={cancelAutocut}
         />
       )}
       <Notice

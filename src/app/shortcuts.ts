@@ -37,6 +37,13 @@ export interface ShortcutContext {
   startSwap: (cell: number) => void;
   /** Move a pending swap's focus to its other group box. */
   switchSwapBox: () => void;
+  /** An auto-cut waits on a group: Escape cancels it and other keys are swallowed. */
+  autocutPending: boolean;
+  cancelAutocut: () => void;
+  /** Auto-cut one group (X over its tile). */
+  autocutGroup: (group: number) => void;
+  /** Auto-cut as the toolbar button does (X over no tile): the lone group, or pick one. */
+  startAutocut: () => void;
   /** Renumber groups by spike count, most first. */
   sortGroups: () => void;
   closePane: () => void;
@@ -216,10 +223,26 @@ export function useShortcuts(context: ShortcutContext) {
         }
         return;
       }
+      if (c.autocutPending) {
+        e.preventDefault();
+        if (e.key === "Escape") {
+          c.cancelAutocut();
+        }
+        return;
+      }
       const hovered = c.hoveredTile.current;
       if (e.key === "s" && c.ready && !e.repeat && hovered !== null) {
         e.preventDefault();
         c.startSwap(hovered);
+        return;
+      }
+      if (e.key.toLowerCase() === "x" && c.ready && !e.repeat) {
+        e.preventDefault();
+        if (hovered !== null) {
+          c.autocutGroup(hovered);
+        } else {
+          c.startAutocut();
+        }
         return;
       }
       // Escape closes the focused panel or leaves the 2D lasso. In 3D, L changes

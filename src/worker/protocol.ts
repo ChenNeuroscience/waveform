@@ -1,3 +1,4 @@
+import type { AutocutOptions } from "./autocut";
 /** The worker request protocol: each request type's payload and result, shared by
  * the client (client.ts) and the worker (engine.worker.ts) so a renamed request or
  * field fails to compile rather than at runtime. */
@@ -51,6 +52,9 @@ export type EditRequest = Session & {
     | ({ action: "polygon"; dest: number } & RegionEdit)
     /** Renumber cells 1 and up by spike count, most first; cell 0 stays. */
     | { action: "sort" }
+    /** Cut `group`'s spikes automatically: noise stays in `group`, clusters take the
+     * lowest unused cells, largest first (see `AutocutBuilder::apply`). */
+    | { action: "autocut"; group: number; options: AutocutOptions }
   );
 export type SplitRequest = Session &
   (

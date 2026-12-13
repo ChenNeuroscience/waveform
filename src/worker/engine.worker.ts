@@ -18,6 +18,7 @@ import {
   analysis,
   ask,
   command,
+  selectAutocut,
   exportLabels,
   lfpDistribution,
   positionHeader,
@@ -28,6 +29,7 @@ import {
 } from "./compute";
 import { openStore, put } from "./history";
 import { streamFile, copyU8, withU16, withF32, type Core } from "./wasm";
+import { autocutDescription, runAutocut } from "./autocut";
 import { Superseded } from "./protocol";
 import { readHeader, type RecordingHeader } from "./recording";
 import type { RequestType, WorkerMessage, WorkerResult } from "./protocol";
@@ -70,9 +72,11 @@ let currentHeaders: Record<string, Header> = {};
 // Amplitudes and timestamps never change for a recording, so they are sent only
 // when the recording changes; client.ts reattaches them to later views.
 let populationSent = "";
-function progress(id: number, value: number, message: string) {
-  self.postMessage({ id, progress: value, message });
+function progress(id: number, value: number, message: string, log?: string[]) {
+  self.postMessage({ id, progress: value, message, log });
 }
+/** Set by a cancel message, which is handled on arrival rather than queued. */
+let autocutCancelled = false;
 async function recordingFor(w: Core, key: string, file: File): Promise<Recording> {
   let r = recordings.get(key);
   if (!r) {
@@ -514,15 +518,20 @@ async function handle(m: WorkerMessage): Promise<WorkerResult<RequestType>> {
     const cells =
       m.action === "sort"
         ? []
-        : m.action === "merge" || m.action === "swap"
-          ? [m.source, m.dest]
-          : [m.dest];
+        : m.action === "autocut"
+          ? [m.group]
+          : m.action === "merge" || m.action === "swap"
+            ? [m.source, m.dest]
+            : [m.dest];
     if (!cells.every((n) => Number.isInteger(n) && n >= 0 && n < 1024)) {
       throw new Error("Cells must be 0–1023.");
     }
     const id = crypto.randomUUID();
     let settings = defaultSettings;
     let run: () => number;
+    let autocut: number | undefined;
+    let description = m.description;
+    let autocutResult: ViewMessage["autocut"];
     if (m.action === "polygon" || m.action === "paint") {
       // PCA edits name the PCA they were drawn on (see the features request).
       const pca = m.featureKey?.startsWith(`${r.key}|pca:`)
@@ -582,15 +591,61 @@ async function handle(m: WorkerMessage): Promise<WorkerResult<RequestType>> {
         );
     } else if (m.action === "sort") {
       run = () => w.command_sort();
+    } else if (m.action === "autocut") {
+      const o = m.options;
+      const valid = [o.samples, o.start, o.mergeDip, o.splitDip, o.ppca].every(
+        (v) => Number.isFinite(v) && v >= 0,
+      );
+      if (!valid) {
+        throw new Error("Invalid auto-cut settings.");
+      }
+      const check = () => {
+        if (autocutCancelled) {
+          throw new Superseded("Auto-cut cancelled.");
+        }
+      };
+      const handle = await runAutocut(
+        w,
+        recordings.get(s.asset)!,
+        o,
+        m.group,
+        (cut) => selectAutocut(w, inputs(s, { settings }), cut, m.group),
+        check,
+        (f, message, log) => progress(m.id, f, message, log),
+      );
+      autocut = handle;
+      run = () => w.command_autocut(handle, m.group);
     } else {
       const { source: from, dest } = m;
       run = () => w.command_relabel(from, dest, m.action === "swap" ? 1 : 0);
     }
-    const { changed, patch } = await command(w, inputs(s, { settings, patch: id }), run);
-    if (changed) {
-      s = await record(s, { id, description: m.description, changed }, patch, m.newCut);
+    try {
+      const { changed, patch } = await command(w, inputs(s, { settings, patch: id }), run);
+      if (autocut !== undefined && m.action === "autocut") {
+        const groups = [
+          ...new Uint16Array(
+            w.memory.buffer,
+            w.autocut_groups(autocut),
+            w.autocut_groups_len(autocut),
+          ),
+        ];
+        description = autocutDescription(m.group, groups);
+        autocutResult = {
+          group: m.group,
+          groups,
+          shift: w.autocut_shift(autocut),
+          summary: changed ? description : `Auto-cut found nothing to split in group ${m.group}.`,
+        };
+      }
+      if (changed) {
+        s = await record(s, { id, description, changed }, patch, m.newCut);
+      }
+    } finally {
+      if (autocut !== undefined) {
+        w.autocut_free(autocut);
+      }
     }
-    return view(w, s);
+    return { ...(await view(w, s)), autocut: autocutResult };
   }
   if (m.type === "undo" || m.type === "redo") {
     const from = m.type === "undo" ? s.undo : s.redo;
@@ -637,7 +692,15 @@ async function handle(m: WorkerMessage): Promise<WorkerResult<RequestType>> {
 }
 let queue = Promise.resolve();
 self.onmessage = (event: MessageEvent) => {
-  const m = event.data as WorkerMessage | { type: "init"; url: string };
+  const m = event.data as
+    WorkerMessage | { type: "init"; url: string } | { type: "cancel_autocut" };
+  if (m.type === "cancel_autocut") {
+    autocutCancelled = true;
+    return;
+  }
+  if (m.type === "edit" && m.action === "autocut") {
+    autocutCancelled = false;
+  }
   if (m.type === "init") {
     wasmPromise = fetch(m.url)
       .then(async (r) => {

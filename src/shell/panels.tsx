@@ -256,6 +256,48 @@ export function SettingsPanel({
       ),
     },
     {
+      title: "Auto-cut",
+      content: (
+        <>
+          <Slider
+            label="Fit sample size"
+            value={settings.autocutSamples}
+            min={2000}
+            max={50000}
+            step={1000}
+            unit="spikes"
+            onChange={(v) => update("autocutSamples", v)}
+          />
+          <Slider
+            label="Starting pieces"
+            value={settings.autocutStart}
+            min={10}
+            max={150}
+            step={5}
+            onChange={(v) => update("autocutStart", v)}
+          />
+          <Slider
+            label="Merge if valley ÷ peak is at least"
+            value={settings.autocutMerge}
+            min={0.2}
+            max={1.2}
+            step={0.05}
+            hint={() => "Higher keeps more, smaller clusters"}
+            onChange={(v) => update("autocutMerge", v)}
+          />
+          <Slider
+            label="Split if valley ÷ peak is below"
+            value={settings.autocutSplit}
+            min={0.05}
+            max={0.8}
+            step={0.05}
+            hint={() => "Higher splits more readily"}
+            onChange={(v) => update("autocutSplit", v)}
+          />
+        </>
+      ),
+    },
+    {
       title: "Spatial rate map",
       content: (
         <>
@@ -534,6 +576,10 @@ export function HelpPanel() {
       <Shortcut keys="S" text="Swap cell under pointer (Esc cancels)" />
       <Shortcut keys="Space / Tab" text="Switch between the swap's two group boxes" />
       <Shortcut keys="N" text="Sort groups by spike count, most first" />
+      <Shortcut
+        keys="X"
+        text="Auto-cut the group under the pointer (elsewhere: as the toolbar button)"
+      />
       <Shortcut keys="⌘ / Ctrl Z" text="Undo" />
       <Shortcut keys="⌘ / Ctrl ⇧ Z / Ctrl Y" text="Redo" />
       <Shortcut keys="⌘ / Ctrl S" text="Export .cut" />

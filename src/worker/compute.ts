@@ -470,6 +470,12 @@ export async function command(
     patch: copyU8(w, w.command_output(), w.command_output_len()),
   };
 }
+/** Points the auto-cut `cut` at the spikes in `group` at `inputs`' history. */
+export async function selectAutocut(w: Core, inputs: ComputeInputs, cut: number, group: number) {
+  if ((await resolve(w, inputs, () => w.command_autocut_group(cut, group))) < 0) {
+    throw new Error("Invalid auto-cut group.");
+  }
+}
 /** The labels at `inputs`' history as cut-file (or .clu) text, in chunks. */
 export async function exportLabels(w: Core, inputs: ComputeInputs, format: "cut" | "clu") {
   const n = inputs.recording!.n;

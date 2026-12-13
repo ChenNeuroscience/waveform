@@ -23,3 +23,7 @@ cli = ["dep:clap"]
 name = "synthetic"
 path = "cli/synthetic.rs"
 required-features = ["cli"]
+[[bin]]
+name = "autocut"
+path = "cli/autocut.rs"
+required-features = ["cli"]

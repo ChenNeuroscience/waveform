@@ -6,6 +6,7 @@ import {
   Keyboard,
   Settings as SettingsIcon,
   History,
+  WandSparkles,
 } from "lucide-react";
 import type { PlotMode, ViewData } from "../types";
 import type { VisiblePlots } from "../tiles/TileWall";
@@ -68,6 +69,9 @@ export function Toolbar(p: {
   onOperation: (type: "undo" | "redo") => void;
   /** Renumber groups by spike count, most first. */
   onSort: () => void;
+  /** Cut automatically; offered only while every spike is in group 0. */
+  onAutocut: () => void;
+  canAutocut: boolean;
   /** Start a swap of two groups, both boxes empty. */
   onSwap: () => void;
   onPanel: (panel: PanelName) => void;
@@ -127,6 +131,18 @@ export function Toolbar(p: {
         onClick={p.onSort}
       >
         <SortIcon />
+      </button>
+      <button
+        title={
+          p.canAutocut
+            ? "Auto-cut a group: cluster its spikes automatically (PCA features, k-means over-clustering, unimodality merges, mixture-of-PPCA refinement). With several groups, pick one, or press X over its tile [X]"
+            : "Auto-cut needs spikes to cut"
+        }
+        aria-label="Auto-cut"
+        disabled={!p.ready || !p.canAutocut}
+        onClick={p.onAutocut}
+      >
+        <WandSparkles size={17} />
       </button>
       <button
         title="Swap two groups [S over a tile]"

@@ -3087,3 +3087,54 @@ kbd {
   right: 6px;
   bottom: 6px;
 }
+
+/* Auto-cut progress: a modal that blocks the app until the cut finishes or is cancelled. */
+.autocut-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  background: rgb(20 24 30 / 0.28);
+}
+.autocut-dialog {
+  width: min(440px, calc(100vw - 32px));
+  padding: 16px 18px 14px;
+  border: 1px solid #c8cdd3;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 10px 32px rgb(0 0 0 / 0.22);
+  display: grid;
+  gap: 8px;
+}
+.autocut-dialog h2 {
+  margin: 0;
+  font-size: 15px;
+}
+.autocut-dialog progress {
+  width: 100%;
+  height: 8px;
+}
+.autocut-message {
+  margin: 0;
+  color: #4a525c;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.autocut-log {
+  margin: 0;
+  padding: 6px 8px 6px 26px;
+  max-height: 160px;
+  overflow: auto;
+  border-radius: 4px;
+  background: #f4f5f7;
+  font:
+    12px/1.5 ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
+  color: #343a43;
+}
+.autocut-dialog button {
+  justify-self: end;
+}

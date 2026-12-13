@@ -33,7 +33,7 @@ const pending = new Map<
   {
     resolve: (data: any) => void;
     reject: (e: Error) => void;
-    progress?: (n: number, message: string) => void;
+    progress?: (n: number, message: string, log?: string[]) => void;
   }
 >();
 worker.onmessage = (e) => {
@@ -43,7 +43,7 @@ worker.onmessage = (e) => {
     return;
   }
   if (m.progress !== undefined) {
-    p.progress?.(m.progress, m.message);
+    p.progress?.(m.progress, m.message, m.log);
     return;
   }
   pending.delete(m.id);
@@ -59,10 +59,14 @@ worker.onerror = (e) => {
   }
   pending.clear();
 };
+/** Stop a running auto-cut at its next step; its edit then fails as superseded. */
+export function cancelAutocut() {
+  worker.postMessage({ type: "cancel_autocut" });
+}
 export function request<K extends RequestType>(
   type: K,
   payload: Payload<K>,
-  progress?: (n: number, message: string) => void,
+  progress?: (n: number, message: string, log?: string[]) => void,
 ): Promise<Result<K>> {
   return new Promise((resolve, reject) => {
     const n = ++id;

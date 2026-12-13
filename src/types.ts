@@ -37,6 +37,8 @@ export interface Trial {
   /** Those files named for the trial, such as a log file time labels can read. */
   auxFiles?: File[];
 }
+/** Spikes a group needs before auto-cut will fit it. */
+export const AUTOCUT_MIN_SPIKES = 200;
 export const RENDERING_MODES = ["fixed", "density", "drift"] as const;
 export type RenderingMode = (typeof RENDERING_MODES)[number];
 export interface Settings {
@@ -62,6 +64,12 @@ export interface Settings {
   lfpFreqBin: number;
   /** The spike phase histogram's bin width (degrees). */
   lfpPhaseBin: number;
+  /** Auto-cut: records sampled for fitting, starting pieces, and the valley-to-peak
+   * ratios at or above which pieces merge and below which clusters split. */
+  autocutSamples: number;
+  autocutStart: number;
+  autocutMerge: number;
+  autocutSplit: number;
 }
 export const defaultSettings: Settings = {
   pcaSamples: 5000,
@@ -84,6 +92,10 @@ export const defaultSettings: Settings = {
   lfpHigh: 12,
   lfpFreqBin: 0.25,
   lfpPhaseBin: 15,
+  autocutSamples: 20000,
+  autocutStart: 60,
+  autocutMerge: 0.8,
+  autocutSplit: 0.7,
 };
 export type PlotMode = "waveforms" | "spatial" | "direction" | "speed" | "ac" | "sc" | "phase";
 export type FeatureMode = "amplitudes" | "pca";
@@ -162,7 +174,11 @@ export interface ViewData {
 }
 /** A worker view: features/times are sent only when the recording changes. */
 export type ViewMessage = Omit<ViewData, "features" | "times"> &
-  Partial<Pick<ViewData, "features" | "times">>;
+  Partial<Pick<ViewData, "features" | "times">> & {
+    /** After an auto-cut of `group`: the groups its clusters went to, largest first, how
+     * far the groups above `group` moved up to make room, and what it did, in words. */
+    autocut?: { group: number; groups: number[]; shift: number; summary: string };
+  };
 /** The animal's path, shared by every cell; sent once per position settings. */
 export interface Trajectory {
   /** Its key in the worker's compute graph: equal keys mean an identical path. */

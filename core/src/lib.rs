@@ -21,6 +21,7 @@ mod position;
 mod processing;
 mod projection;
 mod spatial_ac;
+pub mod autocut;
 pub mod synthetic;
 mod time_labels;
 mod waves;
