@@ -849,17 +849,19 @@ export default function App() {
         phase: "start",
         group,
       });
-      // Grow until released, stopped or no split pays, then wait as a draft: continuing
-      // grows it again, as a fresh press would.
+      // Grow until stopped or no split pays, then wait as a draft, which can grow again.
+      // Splitting runs on in its own worker while each step shows its newest cut, so a
+      // stop pauses it, to show (and keep) exactly the cut it stopped at.
       for (;;) {
-        while (d?.autocutLive) {
-          const { clusters, groups, done } = d.autocutLive;
-          const draft = done || control.stop || control.cancel;
-          setLive({ group, clusters, groups, draft, done });
-          if (draft) {
-            break;
-          }
+        while (d?.autocutLive && !d.autocutLive.done && !control.stop && !control.cancel) {
+          setLive({ ...d.autocutLive, draft: false });
           d = await operation("autocut", { phase: "step" });
+        }
+        if (d?.autocutLive && !d.autocutLive.done && !control.cancel) {
+          d = await operation("autocut", { phase: "pause" });
+        }
+        if (d?.autocutLive && !control.cancel) {
+          setLive({ ...d.autocutLive, draft: true });
         }
         if (!d) {
           // Failed or cancelled while reading: the worker has dropped it.

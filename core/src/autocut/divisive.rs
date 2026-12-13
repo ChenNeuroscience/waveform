@@ -5,6 +5,10 @@
 //! two Gaussians explain best beyond one (`separation`, BIC times
 //! `Options::penalty`), then lets spikes settle between clusters with a few passes
 //! of hard-assignment EM. It stops when no split pays.
+//!
+//! In the app the divider runs in a worker of its own (`divider_*`), on the sample's
+//! features, and posts its model after each split; the main worker labels every
+//! member with the latest model it has time for (`autocut_model`).
 use super::*;
 use std::collections::HashMap;
 
@@ -12,7 +16,6 @@ use std::collections::HashMap;
 const SETTLE: u32 = 3;
 
 pub struct Divider {
-    features: Features,
     p: Points,
     /// Per sampled spike: its cluster (an index of `model.clusters`), or
     /// `usize::MAX` for noise.
@@ -155,19 +158,28 @@ fn membership(g: &[usize]) -> (usize, u64) {
     (g.len(), hash)
 }
 
+/// Features fitted to `sample` (sampled records back to back, see `sample_plan`),
+/// and the sample's own features.
+pub(super) fn sample_points(
+    sample: &[u8],
+    o: &Options,
+    log: &mut Vec<String>,
+) -> (Features, Points) {
+    let m = sample.len() / 216;
+    let all: Vec<usize> = (0..m).collect();
+    let features = Features::fit(sample, &all, o.max_dims, log);
+    let d = features.dims();
+    let mut x = vec![0.; m * d];
+    for i in 0..m {
+        features.project(sample, i, &mut x[i * d..][..d]);
+    }
+    (features, Points { d, x })
+}
+
 impl Divider {
-    /// `sample` holds the sampled records back to back (see `sample_plan`).
-    pub fn new(sample: &[u8], o: &Options) -> Self {
-        let m = sample.len() / 216;
-        let all: Vec<usize> = (0..m).collect();
-        let mut log = vec![];
-        let features = Features::fit(sample, &all, o.max_dims, &mut log);
-        let d = features.dims();
-        let mut x = vec![0.; m * d];
-        for i in 0..m {
-            features.project(sample, i, &mut x[i * d..][..d]);
-        }
-        let p = Points { d, x };
+    /// A cut of the sample's features `p` as one cluster (plus noise).
+    pub(super) fn new(p: Points, o: &Options, log: Vec<String>) -> Self {
+        let (m, d) = (p.n(), p.d);
         let log_volume = (0..d)
             .map(|j| {
                 let (lo, hi) = (0..m).fold((f64::MAX, f64::MIN), |(lo, hi), i| {
@@ -179,7 +191,6 @@ impl Divider {
         let mut divider = Self {
             penalty: cluster_penalty(d, m, o.penalty),
             min_size: (2 * d).max(20),
-            features,
             labels: vec![0; m],
             p,
             model: Model {
@@ -211,20 +222,11 @@ impl Divider {
             }
         }
     }
+    pub(super) fn model(&self) -> &Model {
+        &self.model
+    }
     pub fn clusters(&self) -> usize {
         self.model.clusters.len()
-    }
-    pub fn dims(&self) -> usize {
-        self.p.d
-    }
-    /// The features of record `i` of `records`.
-    pub fn project(&self, records: &[u8], i: usize, out: &mut [f64]) {
-        self.features.project(records, i, out);
-    }
-    /// The cluster of a spike with features `x`, or None for noise; `z` is scratch
-    /// of the same length.
-    pub fn assign(&self, x: &[f64], z: &mut [f64]) -> Option<usize> {
-        self.model.assign(x, z)
     }
     /// Split the cluster that gains most and settle; false once no split pays.
     pub fn step(&mut self) -> bool {
@@ -262,11 +264,11 @@ impl Divider {
         ));
         true
     }
-    /// The cut so far, ready to label any record.
-    pub fn fitted(&self) -> Fitted {
+    /// The cut so far with `features`, ready to label any record.
+    fn fitted(&self, features: &Features) -> Fitted {
         Fitted {
             dims: self.p.d,
-            features: self.features.clone(),
+            features: features.clone(),
             model: self.model.clone(),
             rules: vec![],
             log: self.log.clone(),
@@ -278,10 +280,51 @@ impl Divider {
 /// so far after every split (and once at the start).
 pub fn divide(records: &[u8], o: &Options, mut report: impl FnMut(usize, &Fitted)) -> Fitted {
     let n = records.len() / 216;
-    let mut d = Divider::new(&gather(records, &sample_plan(n, o.sample)), o);
-    report(0, &d.fitted());
+    let mut log = vec![];
+    let (features, p) = sample_points(&gather(records, &sample_plan(n, o.sample)), o, &mut log);
+    let mut d = Divider::new(p, o, log);
+    report(0, &d.fitted(&features));
     while d.step() {
-        report(d.splits, &d.fitted());
+        report(d.splits, &d.fitted(&features));
     }
-    d.fitted()
+    d.fitted(&features)
+}
+
+/// A divider for the cut worker, with its model as bytes for posting.
+pub struct DividerHandle {
+    divider: Divider,
+    model: Vec<u8>,
+}
+/// Start a cut of `bytes` of sample features (rows of `d` little-endian f64s, from
+/// `autocut_points`), with the app's options.
+#[no_mangle]
+pub unsafe extern "C" fn divider_new(d: usize, p: *const u8, bytes: usize) -> *mut DividerHandle {
+    let x = f64s(std::slice::from_raw_parts(p, bytes));
+    let divider = Divider::new(Points { d, x }, &Options::default(), vec![]);
+    Box::into_raw(Box::new(DividerHandle {
+        divider,
+        model: vec![],
+    }))
+}
+/// Split once more; returns 1 if a split was made, 0 once no split pays.
+#[no_mangle]
+pub unsafe extern "C" fn divider_split(h: *mut DividerHandle) -> u32 {
+    (*h).divider.step() as u32
+}
+/// The model so far as bytes (see `Model::write`), for `autocut_model`; its length
+/// is `divider_model_len`.
+#[no_mangle]
+pub unsafe extern "C" fn divider_model(h: *mut DividerHandle) -> *const u8 {
+    let h = &mut *h;
+    h.model.clear();
+    h.divider.model().write(h.divider.p.d, &mut h.model);
+    h.model.as_ptr()
+}
+#[no_mangle]
+pub unsafe extern "C" fn divider_model_len(h: *const DividerHandle) -> usize {
+    (*h).model.len()
+}
+#[no_mangle]
+pub unsafe extern "C" fn divider_free(h: *mut DividerHandle) {
+    drop(Box::from_raw(h));
 }

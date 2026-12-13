@@ -522,7 +522,46 @@ struct Model {
     /// Score of the uniform noise cluster.
     noise: f64,
 }
+/// Little-endian f64s from `bytes`, which may be unaligned.
+fn f64s(bytes: &[u8]) -> Vec<f64> {
+    bytes
+        .chunks_exact(8)
+        .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
+        .collect()
+}
 impl Model {
+    /// Appends the model in `d` dimensions as little-endian f64s: the cluster count,
+    /// the noise score, then per cluster its mean, Cholesky factor (column-major) and
+    /// constant. `read` takes it back.
+    fn write(&self, d: usize, out: &mut Vec<u8>) {
+        let mut put = |v: f64| out.extend(v.to_le_bytes());
+        put(self.clusters.len() as f64);
+        put(self.noise);
+        for g in &self.clusters {
+            g.mean.iter().chain(g.chol.iter()).for_each(|&v| put(v));
+            put(g.constant);
+        }
+        debug_assert!(self.clusters.iter().all(|g| g.mean.len() == d));
+    }
+    /// A model written by `write` in `d` dimensions, or None if malformed.
+    fn read(d: usize, bytes: &[u8]) -> Option<Self> {
+        let v = f64s(bytes);
+        let (&k, &noise) = (v.first()?, v.get(1)?);
+        let size = d + d * d + 1;
+        let k = k as usize;
+        if v.len() != 2 + k * size {
+            return None;
+        }
+        let clusters = v[2..]
+            .chunks_exact(size)
+            .map(|c| Gaussian {
+                mean: DVector::from_column_slice(&c[..d]),
+                chol: DMatrix::from_column_slice(d, d, &c[d..d + d * d]),
+                constant: c[size - 1],
+            })
+            .collect();
+        Some(Self { clusters, noise })
+    }
     /// Best cluster for `x`: `None` for noise.
     fn assign(&self, x: &[f64], z: &mut [f64]) -> Option<usize> {
         let mut best = (self.noise, None);
@@ -1056,7 +1095,12 @@ pub struct AutocutBuilder {
     sampled: Vec<u32>,
     ranges: Vec<u32>,
     sample: Vec<u8>,
-    divider: Option<divisive::Divider>,
+    /// Once begun: the features fitted to the sample, and the sample's own features
+    /// as bytes for the cut worker (`autocut_points`).
+    fit: Option<Features>,
+    points: Vec<u8>,
+    /// The latest model from the cut worker (`autocut_model`).
+    model: Option<Model>,
     /// Per member, in order: its features (`autocut_project`).
     features: Vec<f32>,
     /// Per member, as published: 0 for noise, then clusters from 1.
@@ -1142,7 +1186,9 @@ pub extern "C" fn autocut_new(spikes: usize) -> *mut AutocutBuilder {
         options,
         spikes,
         sample: vec![],
-        divider: None,
+        fit: None,
+        points: vec![],
+        model: None,
         features: vec![],
         labels: None,
     };
@@ -1219,16 +1265,37 @@ pub unsafe extern "C" fn autocut_sample(
             .extend_from_slice(&data[(i as usize - first) * 216..][..216]);
     }
 }
-/// Fit features to the sample and start the divisive cut (see `divisive::Divider`);
-/// then `autocut_project` every member. Returns the number of features.
+/// Fit features to the sample, for the cut worker (`autocut_points`, see
+/// `divisive::Divider`); then `autocut_project` every member. Returns the number of
+/// features.
 #[no_mangle]
 pub unsafe extern "C" fn autocut_begin(b: *mut AutocutBuilder) -> u32 {
     let b = &mut *b;
-    let divider = divisive::Divider::new(&std::mem::take(&mut b.sample), &b.options);
-    let d = divider.dims();
-    b.divider = Some(divider);
+    let (fit, p) = divisive::sample_points(&std::mem::take(&mut b.sample), &b.options, &mut vec![]);
+    let d = fit.dims();
+    b.points = p.x.iter().flat_map(|v| v.to_le_bytes()).collect();
+    b.fit = Some(fit);
     b.features = Vec::with_capacity(b.count() * d);
     d as u32
+}
+/// The sample's features, as little-endian f64 rows, for `divider_new`; their byte
+/// length is `autocut_points_len`.
+#[no_mangle]
+pub unsafe extern "C" fn autocut_points(b: *const AutocutBuilder) -> *const u8 {
+    (*b).points.as_ptr()
+}
+#[no_mangle]
+pub unsafe extern "C" fn autocut_points_len(b: *const AutocutBuilder) -> usize {
+    (*b).points.len()
+}
+/// Take a model from the cut worker (`divider_model`) for `autocut_publish`. Returns
+/// its clusters, or 0 if it doesn't fit these features.
+#[no_mangle]
+pub unsafe extern "C" fn autocut_model(b: *mut AutocutBuilder, p: *const u8, bytes: usize) -> u32 {
+    let b = &mut *b;
+    let Some(fit) = &b.fit else { return 0 };
+    b.model = Model::read(fit.dims(), std::slice::from_raw_parts(p, bytes));
+    b.model.as_ref().map_or(0, |m| m.clusters.len() as u32)
 }
 /// Keep the features of the members among records starting at record `first`, in
 /// file order, so the cut can be relabelled without reading the file again.
@@ -1240,11 +1307,11 @@ pub unsafe extern "C" fn autocut_project(
     bytes: usize,
 ) {
     let b = &mut *b;
-    let Some(divider) = &b.divider else { return };
+    let Some(fit) = &b.fit else { return };
     let data = std::slice::from_raw_parts(p, bytes);
-    let mut x = vec![0.; divider.dims()];
+    let mut x = vec![0.; fit.dims()];
     let mut keep = |record: usize| {
-        divider.project(data, record, &mut x);
+        fit.project(data, record, &mut x);
         b.features.extend(x.iter().map(|&v| v as f32));
     };
     let end = first + bytes / 216;
@@ -1261,11 +1328,6 @@ pub unsafe extern "C" fn autocut_project(
         }
     }
 }
-/// Split once more; returns 1 if a split was made, 0 once no split pays.
-#[no_mangle]
-pub unsafe extern "C" fn autocut_split(b: *mut AutocutBuilder) -> u32 {
-    (*b).divider.as_mut().is_some_and(|d| d.step()) as u32
-}
 /// Label every member with the cut so far, for `command_autocut`: clusters numbered
 /// from 1 in the order they were made (stable while the cut grows) or, if `by_size`
 /// is nonzero, by size, largest first. Returns the clusters, or 0 if the members'
@@ -1273,8 +1335,10 @@ pub unsafe extern "C" fn autocut_split(b: *mut AutocutBuilder) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn autocut_publish(b: *mut AutocutBuilder, by_size: u32) -> u32 {
     let b = &mut *b;
-    let Some(divider) = &b.divider else { return 0 };
-    let d = divider.dims();
+    let (Some(fit), Some(model)) = (&b.fit, &b.model) else {
+        return 0;
+    };
+    let d = fit.dims();
     if b.features.len() != b.count() * d {
         return 0;
     }
@@ -1284,10 +1348,10 @@ pub unsafe extern "C" fn autocut_publish(b: *mut AutocutBuilder, by_size: u32) -
         .chunks_exact(d)
         .map(|f| {
             x.iter_mut().zip(f).for_each(|(x, &v)| *x = v as f64);
-            divider.assign(&x, &mut z)
+            model.assign(&x, &mut z)
         })
         .collect();
-    let clusters = divider.clusters();
+    let clusters = model.clusters.len();
     b.labels = Some(if by_size != 0 {
         number(&raw, clusters)
     } else {
@@ -1356,6 +1420,31 @@ mod tests {
         b.members = (!members.is_empty()).then(|| members.to_vec());
         b.labels = Some(found.to_vec());
         b
+    }
+
+    #[test]
+    fn a_model_posted_between_workers_labels_spikes_as_the_original() {
+        // Two blobs in three dimensions, split once by a divider.
+        let mut rng = Rng(7);
+        let mut x = vec![];
+        for i in 0..1800 {
+            // Roughly normal: a sum of four uniforms.
+            let noise: f64 = (0..4).map(|_| rng.unit()).sum::<f64>() * 1.7 - 3.4;
+            x.push(if i / 3 % 2 == 0 { 0. } else { 12. } + noise);
+        }
+        let mut divider =
+            divisive::Divider::new(Points { d: 3, x: x.clone() }, &Options::default(), vec![]);
+        assert!(divider.step());
+        let model = divider.model().clone();
+        let mut bytes = vec![];
+        model.write(3, &mut bytes);
+        let back = Model::read(3, &bytes).unwrap();
+        assert_eq!(back.clusters.len(), 2);
+        assert!(Model::read(3, &bytes[..bytes.len() - 8]).is_none());
+        let mut z = [0.; 3];
+        for row in x.chunks_exact(3) {
+            assert_eq!(back.assign(row, &mut z), model.assign(row, &mut z));
+        }
     }
 
     #[test]

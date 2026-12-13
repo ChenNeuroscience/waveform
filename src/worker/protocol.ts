@@ -53,13 +53,15 @@ export type EditRequest = Session & {
     | { action: "sort" }
   );
 /** A live auto-cut of one group, shown as it grows and recorded as one edit: "start"
- * prepares it (reading the file), each "step" splits for a moment and previews the cut
- * so far, "finish" records it (noise stays in the group, clusters go just after it,
- * largest first; see `AutocutBuilder::apply`) and "cancel" drops it. */
+ * prepares it (reading the file), each "step" lets the cut worker split on and
+ * previews the newest cut it has made, "pause" stops it there, "finish" records the
+ * cut shown (noise stays in the group, clusters go just after it, largest first; see
+ * `AutocutBuilder::apply`) and "cancel" drops it. */
 export type AutocutRequest = Session &
   (
     | { phase: "start"; group: number }
     | { phase: "step" }
+    | { phase: "pause" }
     | { phase: "finish"; newCut?: NewCut }
     | { phase: "cancel" }
   );
